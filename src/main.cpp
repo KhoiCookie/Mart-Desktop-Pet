@@ -25,8 +25,8 @@ using namespace mart;
 namespace {
 
 constexpr UINT WM_TRAY = WM_APP + 1;
-constexpr UINT ID_TOGGLE = 1001, ID_QUIT = 1002, ID_ADD_MART = 1003;
-constexpr int HOTKEY_QUIT = 1, HOTKEY_ADD_MART = 2;
+constexpr UINT ID_TOGGLE = 1001, ID_QUIT = 1002, ID_ADD_MART = 1003, ID_AUDIO = 1004;
+constexpr int HOTKEY_QUIT = 1, HOTKEY_ADD_MART = 2, HOTKEY_SLIDE = 3;
 constexpr const char* kClass = "MartOverlayWindow";
 
 HWND g_hwnd = nullptr;
@@ -37,6 +37,7 @@ int g_vx = 0, g_vy = 0, g_w = 0, g_h = 0;
 
 bool g_running = true;
 bool g_hitsEnabled = true;
+bool g_audioEnabled = true;
 bool g_needResize = false;
 bool g_fullUpdate = false;  // --full : always push the whole surface (debug fallback)
 UINT g_taskbarCreated = 0;
@@ -45,10 +46,13 @@ HICON g_icon = nullptr;
 
 Sprite g_sprite;
 Sprite g_mergeSprite;
+Sprite g_slideSprite;
 Canvas g_canvas;
 Sim g_sim;
+char g_loopPath[MAX_PATH], g_slidePath[MAX_PATH], g_hitPath[MAX_PATH], g_mergePath[MAX_PATH];
+bool g_loopOpen = false, g_slideOpen = false;
+bool g_wasSliding = false;
 
-// ---------------------------------------------------------------------------
 bool loadSprite(int id, Sprite& sprite) {
     HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(id), reinterpret_cast<LPCSTR>(RT_RCDATA));
     if (!r) return false;
@@ -57,6 +61,107 @@ bool loadSprite(int id, Sprite& sprite) {
     const void* p = LockResource(h);
     DWORD n = SizeofResource(nullptr, r);
     return p && parseSprite(static_cast<const uint8_t*>(p), n, sprite);
+}
+
+void assetPath(char* out, const char* name) {
+    char exeDir[MAX_PATH];
+    GetModuleFileNameA(nullptr, exeDir, MAX_PATH);
+    char* slash = std::strrchr(exeDir, '\\');
+    if (slash) slash[1] = '\0';
+    std::snprintf(out, MAX_PATH, "%sassets\\%s", exeDir, name);
+    if (GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES) return;
+
+    // The distributed executable lives in build/, while source assets live in
+    // the project-level assets/ directory. Also support assets beside the exe.
+    slash = std::strrchr(exeDir, '\\');
+    if (slash && slash > exeDir + 2) *slash = '\0';
+    slash = std::strrchr(exeDir, '\\');
+    if (slash) slash[1] = '\0';
+    std::snprintf(out, MAX_PATH, "%sassets\\%s", exeDir, name);
+}
+
+bool openLoop(const char* alias, const char* path) {
+    char cmd[2 * MAX_PATH + 80];
+    const char* type = std::strstr(path, ".mp3") ? " type mpegvideo" : "";
+    std::snprintf(cmd, sizeof(cmd), "open \"%s\"%s alias %s", path, type, alias);
+    if (mciSendStringA(cmd, nullptr, 0, nullptr) != 0) return false;
+    std::snprintf(cmd, sizeof(cmd), "setaudio %s volume to %d", alias,
+                  std::strcmp(alias, "martloop") == 0 ? 180 : 800);
+    mciSendStringA(cmd, nullptr, 0, nullptr);
+    std::snprintf(cmd, sizeof(cmd), "play %s repeat", alias);
+    return mciSendStringA(cmd, nullptr, 0, nullptr) == 0;
+}
+
+void setLoopVolume(const char* alias, int volume) {
+    char cmd[96];
+    std::snprintf(cmd, sizeof(cmd), "setaudio %s volume to %d", alias, volume);
+    mciSendStringA(cmd, nullptr, 0, nullptr);
+}
+
+bool loadAudioPreference() {
+    DWORD enabled = 1, bytes = sizeof(enabled);
+    DWORD type = 0;
+    if (RegGetValueA(HKEY_CURRENT_USER, "Software\\MartDesktopPet", "AudioEnabled",
+                     RRF_RT_REG_DWORD, &type, &enabled, &bytes) != ERROR_SUCCESS) return true;
+    return enabled != 0;
+}
+
+void saveAudioPreference(bool enabled) {
+    HKEY key;
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\MartDesktopPet", 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return;
+    DWORD value = enabled ? 1u : 0u;
+    RegSetValueExA(key, "AudioEnabled", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(key);
+}
+
+void playOnce(const char* alias, const char* path) {
+    char cmd[2 * MAX_PATH + 80];
+    std::snprintf(cmd, sizeof(cmd), "close %s", alias);
+    mciSendStringA(cmd, nullptr, 0, nullptr);
+    const char* type = std::strstr(path, ".mp3") ? " type mpegvideo" : "";
+    std::snprintf(cmd, sizeof(cmd), "open \"%s\"%s alias %s", path, type, alias);
+    if (mciSendStringA(cmd, nullptr, 0, nullptr) != 0) return;
+    std::snprintf(cmd, sizeof(cmd), "play %s", alias);
+    mciSendStringA(cmd, nullptr, 0, nullptr);
+}
+
+void updateAudio(bool hit, bool merged, V2 cursor) {
+    if (!g_audioEnabled) return;
+    float dist = (cursor - g_sim.bodyCenter()).len();
+    float reach = g_sim.drawH() * 3.2f;
+    float proximity = clampf(1.f - dist / reach, 0.f, 1.f);
+    if (g_loopOpen) setLoopVolume("martloop", (int)(180 + proximity * 620));
+    if (g_slideOpen) setLoopVolume("martslide", 800);
+    if (hit) playOnce("marthit", g_hitPath);
+    if (merged) playOnce("martmerge", g_mergePath);
+    if (g_sim.slideMode != g_wasSliding) {
+        if (g_sim.slideMode) {
+            g_slideOpen = openLoop("martslide", g_slidePath);
+        } else if (g_slideOpen) {
+            mciSendStringA("close martslide", nullptr, 0, nullptr);
+            g_slideOpen = false;
+        }
+        g_wasSliding = g_sim.slideMode;
+    }
+}
+
+void setAudioEnabled(bool enabled) {
+    if (g_audioEnabled == enabled) return;
+    g_audioEnabled = enabled;
+    saveAudioPreference(enabled);
+    if (!enabled) {
+        mciSendStringA("close martloop", nullptr, 0, nullptr);
+        mciSendStringA("close martslide", nullptr, 0, nullptr);
+        mciSendStringA("close marthit", nullptr, 0, nullptr);
+        mciSendStringA("close martmerge", nullptr, 0, nullptr);
+        g_loopOpen = g_slideOpen = false;
+    } else {
+        g_loopOpen = openLoop("martloop", g_loopPath);
+        g_slideOpen = g_sim.slideMode && openLoop("martslide", g_slidePath);
+    }
+    g_wasSliding = g_sim.slideMode;
 }
 
 void destroySurface() {
@@ -197,6 +302,7 @@ void showTrayMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuA(m, MF_STRING | (g_hitsEnabled ? MF_CHECKED : 0), ID_TOGGLE, "Mart hits the cursor");
     AppendMenuA(m, MF_STRING, ID_ADD_MART, "Open another Mart  (Ctrl+Alt+M)");
+    AppendMenuA(m, MF_STRING | (g_audioEnabled ? MF_CHECKED : 0), ID_AUDIO, "Audio");
     AppendMenuA(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuA(m, MF_STRING, ID_QUIT, "Quit Mart  (Ctrl+Alt+Q)");
     POINT pt;
@@ -213,6 +319,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_HOTKEY:
             if (wp == HOTKEY_QUIT) g_running = false;
             else if (wp == HOTKEY_ADD_MART) { POINT p; GetCursorPos(&p); g_sim.addMart(V2((float)p.x, (float)p.y - g_sim.drawH())); }
+            else if (wp == HOTKEY_SLIDE) g_sim.slideMode = !g_sim.slideMode;
             return 0;
         case WM_TRAY:
             if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP || lp == WM_CONTEXTMENU) showTrayMenu();
@@ -220,6 +327,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND:
             if (LOWORD(wp) == ID_TOGGLE) g_hitsEnabled = !g_hitsEnabled;
             else if (LOWORD(wp) == ID_ADD_MART) { POINT p; GetCursorPos(&p); g_sim.addMart(V2((float)p.x, (float)p.y - g_sim.drawH())); }
+            else if (LOWORD(wp) == ID_AUDIO) setAudioEnabled(!g_audioEnabled);
             else if (LOWORD(wp) == ID_QUIT) g_running = false;
             return 0;
         case WM_DISPLAYCHANGE:
@@ -256,7 +364,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
     makeDpiAware();
     if (cmdLine && std::strstr(cmdLine, "--full")) g_fullUpdate = true;
 
-    if (!loadSprite(1, g_sprite) || !loadSprite(2, g_mergeSprite)) {
+    if (!loadSprite(1, g_sprite) || !loadSprite(2, g_mergeSprite) || !loadSprite(3, g_slideSprite)) {
         MessageBoxA(nullptr, "Could not load Mart's sprite frames from the executable.", "Mart", MB_ICONERROR);
         return 1;
     }
@@ -282,6 +390,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
     g_taskbarCreated = RegisterWindowMessageA("TaskbarCreated");
     RegisterHotKey(g_hwnd, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q');
     RegisterHotKey(g_hwnd, HOTKEY_ADD_MART, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M');
+    RegisterHotKey(g_hwnd, HOTKEY_SLIDE, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'M');
+    assetPath(g_loopPath, "MartLoop.mp3");
+    assetPath(g_hitPath, "MartKill.mp3");
+    assetPath(g_mergePath, "Mart_Merge.mp3");
+    assetPath(g_slidePath, "Mart_Slide_Loop.mp3");
+    g_audioEnabled = loadAudioPreference();
     g_icon = makeIcon();
     addTrayIcon();
 
@@ -291,6 +405,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
     GetCursorPos(&cp);
     float scale = clampf((float)GetSystemMetrics(SM_CYSCREEN) / 1080.f, 0.6f, 3.f);
     g_sim.init(scale, monitorRectAt(cp), cp.x, cp.y, (float)g_sprite.w / (float)g_sprite.h);
+    if (g_audioEnabled) g_loopOpen = openLoop("martloop", g_loopPath);
 
     double prev = nowSeconds(), lastTopmost = prev;
     bool firstFrame = true;
@@ -331,15 +446,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
         // ---- simulate ----------------------------------------------------
         Output out;
         g_sim.update(dt, in, out);
+        updateAudio(out.cursorHit, out.merged, V2((float)p.x, (float)p.y));
         if (out.setCursor) SetCursorPos(out.x, out.y);
 
         // ---- draw --------------------------------------------------------
         if (firstFrame) g_canvas.forceFullRedraw();
         g_canvas.beginFrame();
-        renderScene(g_canvas, g_sim, g_sprite, &g_mergeSprite);
+        renderScene(g_canvas, g_sim, g_sprite, &g_mergeSprite, &g_slideSprite);
         IRect dirty = g_canvas.endFrame();
-        if (firstFrame) { dirty = IRect{0, 0, g_w, g_h}; firstFrame = false; }
-        if (!dirty.empty()) present(&dirty);
+        if (firstFrame) {
+            dirty = IRect{0, 0, g_w, g_h};
+            firstFrame = false;
+            present(&dirty);
+        } else if (!g_canvas.dirtyRects.empty()) {
+            if (g_fullUpdate) present(nullptr);
+            else for (const IRect& r : g_canvas.dirtyRects) present(&r);
+        }
 
         // Keep above the taskbar and other topmost windows.
         if (t0 - lastTopmost > 1.5) {
@@ -361,6 +483,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
     Shell_NotifyIconA(NIM_DELETE, &g_nid);
     UnregisterHotKey(g_hwnd, HOTKEY_QUIT);
     UnregisterHotKey(g_hwnd, HOTKEY_ADD_MART);
+    UnregisterHotKey(g_hwnd, HOTKEY_SLIDE);
+    mciSendStringA("close martloop", nullptr, 0, nullptr);
+    mciSendStringA("close martslide", nullptr, 0, nullptr);
+    mciSendStringA("close marthit", nullptr, 0, nullptr);
+    mciSendStringA("close martmerge", nullptr, 0, nullptr);
     DestroyWindow(g_hwnd);
     destroySurface();
     if (g_icon) DestroyIcon(g_icon);
