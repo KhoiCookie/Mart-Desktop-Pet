@@ -1,8 +1,18 @@
-# Mart (desktop pet)
+<h1 align="left">
+  <img src="mart_icon_transparent_512.png" width="40" alt="" align="top">
+  Mart Desktop Pet
+</h1>
 
 Mart floats toward your cursor. When he touches it, the cursor becomes a bullet:
 it gets fired away, ricochets around the monitor, and throws sparks every time it
 hits an edge. **Wiggle your mouse** to cancel the velocity.
+
+<p align="left">
+  <img src="https://img.shields.io/badge/claude-%23D97757.svg?style=for-the-badge&logo=claude&logoColor=white" alt="Claude" />
+  <img src="https://img.shields.io/badge/c%2B%2B-%2300599C.svg?style=for-the-badge&logo=cplusplus&logoColor=white" alt="C++" />
+  <img src="https://img.shields.io/badge/Fuck%20it-Ship%20it-blue?style=for-the-badge" alt="Fuck it">
+   <img src="https://img.shields.io/badge/LICENSE-THE%20UNLICENSE-red?style=for-the-badge" alt="LICENSE">
+</p>
 
 ## Run
 Double-click `Mart.exe`. No installer, no DLLs.
