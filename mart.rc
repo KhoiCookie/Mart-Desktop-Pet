@@ -1,0 +1,3 @@
+// Embeds Mart's frames and the DPI/OS manifest into the exe, so it's a single file.
+1 RCDATA "assets/frames.bin"
+1 24 "mart.manifest"
