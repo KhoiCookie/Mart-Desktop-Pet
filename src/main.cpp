@@ -25,8 +25,8 @@ using namespace mart;
 namespace {
 
 constexpr UINT WM_TRAY = WM_APP + 1;
-constexpr UINT ID_TOGGLE = 1001, ID_QUIT = 1002;
-constexpr int HOTKEY_QUIT = 1;
+constexpr UINT ID_TOGGLE = 1001, ID_QUIT = 1002, ID_ADD_MART = 1003;
+constexpr int HOTKEY_QUIT = 1, HOTKEY_ADD_MART = 2;
 constexpr const char* kClass = "MartOverlayWindow";
 
 HWND g_hwnd = nullptr;
@@ -44,18 +44,19 @@ NOTIFYICONDATAA g_nid{};
 HICON g_icon = nullptr;
 
 Sprite g_sprite;
+Sprite g_mergeSprite;
 Canvas g_canvas;
 Sim g_sim;
 
 // ---------------------------------------------------------------------------
-bool loadSprite() {
-    HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(1), reinterpret_cast<LPCSTR>(RT_RCDATA));
+bool loadSprite(int id, Sprite& sprite) {
+    HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(id), reinterpret_cast<LPCSTR>(RT_RCDATA));
     if (!r) return false;
     HGLOBAL h = LoadResource(nullptr, r);
     if (!h) return false;
     const void* p = LockResource(h);
     DWORD n = SizeofResource(nullptr, r);
-    return p && parseSprite(static_cast<const uint8_t*>(p), n, g_sprite);
+    return p && parseSprite(static_cast<const uint8_t*>(p), n, sprite);
 }
 
 void destroySurface() {
@@ -195,6 +196,7 @@ void addTrayIcon() {
 void showTrayMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuA(m, MF_STRING | (g_hitsEnabled ? MF_CHECKED : 0), ID_TOGGLE, "Mart hits the cursor");
+    AppendMenuA(m, MF_STRING, ID_ADD_MART, "Open another Mart  (Ctrl+Alt+M)");
     AppendMenuA(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuA(m, MF_STRING, ID_QUIT, "Quit Mart  (Ctrl+Alt+Q)");
     POINT pt;
@@ -210,12 +212,14 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_HOTKEY:
             if (wp == HOTKEY_QUIT) g_running = false;
+            else if (wp == HOTKEY_ADD_MART) { POINT p; GetCursorPos(&p); g_sim.addMart(V2((float)p.x, (float)p.y - g_sim.drawH())); }
             return 0;
         case WM_TRAY:
             if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP || lp == WM_CONTEXTMENU) showTrayMenu();
             return 0;
         case WM_COMMAND:
             if (LOWORD(wp) == ID_TOGGLE) g_hitsEnabled = !g_hitsEnabled;
+            else if (LOWORD(wp) == ID_ADD_MART) { POINT p; GetCursorPos(&p); g_sim.addMart(V2((float)p.x, (float)p.y - g_sim.drawH())); }
             else if (LOWORD(wp) == ID_QUIT) g_running = false;
             return 0;
         case WM_DISPLAYCHANGE:
@@ -249,13 +253,10 @@ double nowSeconds() {
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
-    HANDLE mutex = CreateMutexA(nullptr, TRUE, "MartDesktopPet_SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;  // one Mart is plenty
-
     makeDpiAware();
     if (cmdLine && std::strstr(cmdLine, "--full")) g_fullUpdate = true;
 
-    if (!loadSprite()) {
+    if (!loadSprite(1, g_sprite) || !loadSprite(2, g_mergeSprite)) {
         MessageBoxA(nullptr, "Could not load Mart's sprite frames from the executable.", "Mart", MB_ICONERROR);
         return 1;
     }
@@ -280,6 +281,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
 
     g_taskbarCreated = RegisterWindowMessageA("TaskbarCreated");
     RegisterHotKey(g_hwnd, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q');
+    RegisterHotKey(g_hwnd, HOTKEY_ADD_MART, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M');
     g_icon = makeIcon();
     addTrayIcon();
 
@@ -334,7 +336,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
         // ---- draw --------------------------------------------------------
         if (firstFrame) g_canvas.forceFullRedraw();
         g_canvas.beginFrame();
-        renderScene(g_canvas, g_sim, g_sprite);
+        renderScene(g_canvas, g_sim, g_sprite, &g_mergeSprite);
         IRect dirty = g_canvas.endFrame();
         if (firstFrame) { dirty = IRect{0, 0, g_w, g_h}; firstFrame = false; }
         if (!dirty.empty()) present(&dirty);
@@ -358,9 +360,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
     timeEndPeriod(1);
     Shell_NotifyIconA(NIM_DELETE, &g_nid);
     UnregisterHotKey(g_hwnd, HOTKEY_QUIT);
+    UnregisterHotKey(g_hwnd, HOTKEY_ADD_MART);
     DestroyWindow(g_hwnd);
     destroySurface();
     if (g_icon) DestroyIcon(g_icon);
-    if (mutex) CloseHandle(mutex);
     return 0;
 }

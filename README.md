@@ -18,6 +18,7 @@ hits an edge. **Wiggle your mouse** to cancel the velocity.
 Double-click `Mart.exe`. No installer, no DLLs.
 
 * Tray icon (Mart's face) -> right-click: toggle "Mart hits the cursor", or Quit
+* **Ctrl+Alt+M** opens another Mart near the cursor; touching Marts merge and grow
 * **Ctrl+Alt+Q** quits from anywhere
 * Mart won't hit while you're holding a mouse button (so he can't fling a window you're dragging)
 

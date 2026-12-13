@@ -215,7 +215,7 @@ inline Col sparkColour(float t) {  // t = remaining life 1..0
     return lerpCol(cool, mid, t / 0.30f);
 }
 
-inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr) {
+inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Sprite* mergeSpr = nullptr) {
     const float S = sim.cfg.scale;
 
     for (const Particle& p : sim.parts) {
@@ -239,12 +239,21 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr) {
     }
 
     // Mart (with the faint light he gives off in the game)
-    const Mart& m = sim.mart;
-    float dh = sim.drawH(), dw = sim.drawW();
-    cv.glow(m.pos.x, m.pos.y + 0.1f * dh, dw * 0.85f, {90, 190, 255}, 0.10f);
-    int frame = spr.ms > 0 ? (int)(m.animT * 1000.f / spr.ms) : 0;
-    float sx = 1.f + m.sq * 0.5f, sy = 1.f - m.sq * 0.5f;
-    cv.sprite(spr, frame, m.pos.x, m.pos.y, dw * sx, dh * sy, m.tilt, 1.f);
+    auto drawMart = [&](const Mart& m) {
+        float dh = sim.drawH(m), dw = sim.drawW(m);
+        cv.glow(m.pos.x, m.pos.y + 0.1f * dh, dw * 0.85f, {90, 190, 255}, 0.10f);
+        const Sprite* activeSprite = &spr;
+        int frame = spr.ms > 0 ? (int)(m.animT * 1000.f / spr.ms) : 0;
+        if (mergeSpr && mergeSpr->frames > 0 && m.mergeT >= 0.f &&
+            m.mergeT < mergeSpr->frames * mergeSpr->ms / 1000.f) {
+            activeSprite = mergeSpr;
+            frame = mergeSpr->ms > 0 ? (int)(m.mergeT * 1000.f / mergeSpr->ms) : 0;
+        }
+        float sx = 1.f + m.sq * 0.5f, sy = 1.f - m.sq * 0.5f;
+        cv.sprite(*activeSprite, frame, m.pos.x, m.pos.y, dw * sx, dh * sy, m.tilt, 1.f);
+    };
+    drawMart(sim.mart);
+    for (const Mart& m : sim.extraMarts) drawMart(m);
 
     for (const Particle& p : sim.parts) {
         float t = p.life / p.maxLife;
