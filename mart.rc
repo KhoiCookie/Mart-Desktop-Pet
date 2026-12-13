@@ -2,3 +2,4 @@
 1 RCDATA "assets/frames.bin"
 1 24 "mart.manifest"
 2 RCDATA "assets/merge_frames.bin"
+1 ICON "mart_icon.ico"
