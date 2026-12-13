@@ -134,6 +134,7 @@ struct Mart {
     float sq = 0, sqv = 0;  // squash & stretch spring
     float cooldown = 0;
     float animT = 0;
+    float size = 1.f;
 };
 
 struct Bullet {
@@ -166,6 +167,7 @@ public:
     Config cfg;
     Rng rng;
     Mart mart;
+    std::vector<Mart> extraMarts;
     Bullet bullet;
     std::vector<Particle> parts;
     Stats stats;
@@ -188,8 +190,15 @@ public:
     float S(float v) const { return cfg.S(v); }
     float drawH() const { return S(cfg.martHeight); }
     float drawW() const { return drawH() * aspect; }
-    V2 bodyCenter() const { return mart.pos + V2(0, 0.17f * drawH()); }
+    float drawH(const Mart& m) const { return drawH() * m.size; }
+    float drawW(const Mart& m) const { return drawW() * m.size; }
+    V2 bodyCenter() const { return bodyCenter(mart); }
+    V2 bodyCenter(const Mart& m) const { return m.pos + V2(0, 0.17f * drawH(m)); }
     bool busy() const { return bullet.active || !parts.empty(); }
+
+    void addMart(V2 pos) {
+        Mart m; m.pos = pos; m.ang = kPi / 2; extraMarts.push_back(m);
+    }
 
     void update(float dt, const Input& in, Output& out) {
         out = Output{};
@@ -205,6 +214,16 @@ public:
         bool canHit = in.hitsEnabled && mart.cooldown <= 0 && !in.buttonDown;
 
         stepMart(dt, cursor, canHit);
+        for (Mart& m : extraMarts) {
+            V2 to = cursor - bodyCenter(m);
+            float want = std::atan2(to.y, to.x), diff = wrapPi(want - m.ang);
+            m.ang += clampf(diff, -cfg.martTurnRate * dt, cfg.martTurnRate * dt);
+            m.speed += clampf(S(cfg.martMaxSpeed) - m.speed, -S(cfg.martAccel) * 2.5f * dt, S(cfg.martAccel) * dt);
+            m.knock *= std::exp(-3.2f * dt);
+            m.pos += (V2(std::cos(m.ang), std::sin(m.ang)) * m.speed + m.knock) * dt;
+            m.animT += dt;
+        }
+        mergeTouchingMarts();
 
         if (canHit && ellipseHit(prevCursor, cursor)) {
             launch(cursor, in);
@@ -213,6 +232,22 @@ public:
         prevCursor = cursor;
 
         updateParticles(dt);
+    }
+
+    void mergeTouchingMarts() {
+        if (extraMarts.empty()) return;
+        std::vector<Mart> all; all.reserve(extraMarts.size() + 1); all.push_back(mart);
+        all.insert(all.end(), extraMarts.begin(), extraMarts.end());
+        for (size_t i = 0; i < all.size(); ++i) for (size_t j = i + 1; j < all.size();) {
+            float reach = 0.42f * (drawW(all[i]) + drawW(all[j]));
+            if ((bodyCenter(all[i]) - bodyCenter(all[j])).len() > reach) { ++j; continue; }
+            Mart& a = all[i]; Mart b = all[j];
+            float volume = a.size*a.size*a.size + b.size*b.size*b.size;
+            a.pos = (a.pos * (a.size*a.size*a.size) + b.pos * (b.size*b.size*b.size)) * (1.f / volume);
+            a.size = std::min(3.f, std::cbrt(volume));
+            all.erase(all.begin() + j);
+        }
+        mart = all.front(); extraMarts.assign(all.begin() + 1, all.end());
     }
 
     // ---- Mart ------------------------------------------------------------
@@ -254,7 +289,7 @@ public:
     // Is the cursor segment a->b inside Mart's body ellipse?
     bool ellipseHit(V2 a, V2 b) const {
         V2 c = bodyCenter();
-        float rx = 0.37f * drawW(), ry = 0.30f * drawH();
+        float rx = 0.37f * drawW(mart), ry = 0.30f * drawH(mart);
         float len = (b - a).len();
         int steps = std::max(1, (int)std::ceil(len / S(6.f)));
         for (int i = 0; i <= steps; ++i) {

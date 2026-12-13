@@ -239,12 +239,15 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr) {
     }
 
     // Mart (with the faint light he gives off in the game)
-    const Mart& m = sim.mart;
-    float dh = sim.drawH(), dw = sim.drawW();
-    cv.glow(m.pos.x, m.pos.y + 0.1f * dh, dw * 0.85f, {90, 190, 255}, 0.10f);
-    int frame = spr.ms > 0 ? (int)(m.animT * 1000.f / spr.ms) : 0;
-    float sx = 1.f + m.sq * 0.5f, sy = 1.f - m.sq * 0.5f;
-    cv.sprite(spr, frame, m.pos.x, m.pos.y, dw * sx, dh * sy, m.tilt, 1.f);
+    auto drawMart = [&](const Mart& m) {
+        float dh = sim.drawH(m), dw = sim.drawW(m);
+        cv.glow(m.pos.x, m.pos.y + 0.1f * dh, dw * 0.85f, {90, 190, 255}, 0.10f);
+        int frame = spr.ms > 0 ? (int)(m.animT * 1000.f / spr.ms) : 0;
+        float sx = 1.f + m.sq * 0.5f, sy = 1.f - m.sq * 0.5f;
+        cv.sprite(spr, frame, m.pos.x, m.pos.y, dw * sx, dh * sy, m.tilt, 1.f);
+    };
+    drawMart(sim.mart);
+    for (const Mart& m : sim.extraMarts) drawMart(m);
 
     for (const Particle& p : sim.parts) {
         float t = p.life / p.maxLife;
