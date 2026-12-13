@@ -44,18 +44,19 @@ NOTIFYICONDATAA g_nid{};
 HICON g_icon = nullptr;
 
 Sprite g_sprite;
+Sprite g_mergeSprite;
 Canvas g_canvas;
 Sim g_sim;
 
 // ---------------------------------------------------------------------------
-bool loadSprite() {
-    HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(1), reinterpret_cast<LPCSTR>(RT_RCDATA));
+bool loadSprite(int id, Sprite& sprite) {
+    HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(id), reinterpret_cast<LPCSTR>(RT_RCDATA));
     if (!r) return false;
     HGLOBAL h = LoadResource(nullptr, r);
     if (!h) return false;
     const void* p = LockResource(h);
     DWORD n = SizeofResource(nullptr, r);
-    return p && parseSprite(static_cast<const uint8_t*>(p), n, g_sprite);
+    return p && parseSprite(static_cast<const uint8_t*>(p), n, sprite);
 }
 
 void destroySurface() {
@@ -255,7 +256,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
     makeDpiAware();
     if (cmdLine && std::strstr(cmdLine, "--full")) g_fullUpdate = true;
 
-    if (!loadSprite()) {
+    if (!loadSprite(1, g_sprite) || !loadSprite(2, g_mergeSprite)) {
         MessageBoxA(nullptr, "Could not load Mart's sprite frames from the executable.", "Mart", MB_ICONERROR);
         return 1;
     }
@@ -335,7 +336,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
         // ---- draw --------------------------------------------------------
         if (firstFrame) g_canvas.forceFullRedraw();
         g_canvas.beginFrame();
-        renderScene(g_canvas, g_sim, g_sprite);
+        renderScene(g_canvas, g_sim, g_sprite, &g_mergeSprite);
         IRect dirty = g_canvas.endFrame();
         if (firstFrame) { dirty = IRect{0, 0, g_w, g_h}; firstFrame = false; }
         if (!dirty.empty()) present(&dirty);

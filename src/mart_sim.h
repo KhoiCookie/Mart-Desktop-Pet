@@ -135,6 +135,7 @@ struct Mart {
     float cooldown = 0;
     float animT = 0;
     float size = 1.f;
+    float mergeT = -1.f;
 };
 
 struct Bullet {
@@ -222,6 +223,7 @@ public:
             m.knock *= std::exp(-3.2f * dt);
             m.pos += (V2(std::cos(m.ang), std::sin(m.ang)) * m.speed + m.knock) * dt;
             m.animT += dt;
+            if (m.mergeT >= 0.f) m.mergeT += dt;
         }
         mergeTouchingMarts();
 
@@ -245,6 +247,7 @@ public:
             float volume = a.size*a.size*a.size + b.size*b.size*b.size;
             a.pos = (a.pos * (a.size*a.size*a.size) + b.pos * (b.size*b.size*b.size)) * (1.f / volume);
             a.size = std::min(3.f, std::cbrt(volume));
+            a.mergeT = 0.f;
             all.erase(all.begin() + j);
         }
         mart = all.front(); extraMarts.assign(all.begin() + 1, all.end());
@@ -283,6 +286,7 @@ public:
         m.sq += m.sqv * dt;
 
         m.animT += dt;
+        if (m.mergeT >= 0.f) m.mergeT += dt;
         m.cooldown = std::max(0.f, m.cooldown - dt);
     }
 
