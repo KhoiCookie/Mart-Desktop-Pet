@@ -63,7 +63,44 @@ bool loadSprite(int id, Sprite& sprite) {
     return p && parseSprite(static_cast<const uint8_t*>(p), n, sprite);
 }
 
+// Writes embedded resource `id` to %TEMP%\\MartDesktopPet\\<name> and returns true on success.
+bool extractAsset(int id, const char* name, char* out) {
+    HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(id), reinterpret_cast<LPCSTR>(RT_RCDATA));
+    if (!r) return false;
+    HGLOBAL h = LoadResource(nullptr, r);
+    const void* p = h ? LockResource(h) : nullptr;
+    DWORD n = SizeofResource(nullptr, r);
+    if (!p || !n) return false;
+
+    char dir[MAX_PATH];
+    DWORD len = GetTempPathA(MAX_PATH, dir);
+    if (!len || len > MAX_PATH - 32) return false;
+    std::strcat(dir, "MartDesktopPet");
+    CreateDirectoryA(dir, nullptr);
+    std::snprintf(out, MAX_PATH, "%s\\%s", dir, name);
+
+    // Skip rewriting if an identical-size copy is already there.
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (GetFileAttributesExA(out, GetFileExInfoStandard, &fa) && fa.nFileSizeHigh == 0 &&
+        fa.nFileSizeLow == n) return true;
+
+    HANDLE f = CreateFileA(out, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = WriteFile(f, p, n, &written, nullptr);
+    CloseHandle(f);
+    return ok && written == n;
+}
+
 void assetPath(char* out, const char* name) {
+    static const struct { const char* name; int id; } kEmbedded[] = {
+        {"MartLoop.mp3", 10}, {"MartKill.mp3", 11},
+        {"Mart_Merge.mp3", 12}, {"Mart_Slide_Loop.mp3", 13},
+    };
+    for (const auto& e : kEmbedded)
+        if (std::strcmp(e.name, name) == 0 && extractAsset(e.id, name, out)) return;
+
     char exeDir[MAX_PATH];
     GetModuleFileNameA(nullptr, exeDir, MAX_PATH);
     char* slash = std::strrchr(exeDir, '\\');

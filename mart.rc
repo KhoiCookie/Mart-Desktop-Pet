@@ -4,3 +4,8 @@
 2 RCDATA "assets/merge_frames.bin"
 3 RCDATA "assets/slide_frames.bin"
 1 ICON "mart_icon.ico"
+// Audio is embedded as well and extracted to %TEMP% at launch (MCI needs a real file).
+10 RCDATA "assets/MartLoop.mp3"
+11 RCDATA "assets/MartKill.mp3"
+12 RCDATA "assets/Mart_Merge.mp3"
+13 RCDATA "assets/Mart_Slide_Loop.mp3"
