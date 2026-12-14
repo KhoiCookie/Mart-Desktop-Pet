@@ -1,97 +1,154 @@
 diff --git a/README.md b/README.md
-index 597e7f4..442f0b7 100644
+index 597e7f4..8ab9f0c 100644
 --- a/README.md
 +++ b/README.md
-@@ -23,6 +23,10 @@ Double-click `Mart.exe`. No installer, no DLLs.
+@@ -17,12 +17,27 @@ hits an edge. **Wiggle your mouse** to cancel the velocity.
+ ## Run
+ Double-click `Mart.exe`. No installer, no DLLs.
+ 
+-* Tray icon (Mart's face) -> right-click: toggle "Mart hits the cursor", or Quit
++* Tray icon (Mart's face) -> right-click: toggle "Mart hits the cursor", **Mart Slide**, open another Mart,
++  turn audio on/off, pick the **audio output device** (dropdown), or Quit
+ * **Ctrl+Alt+M** opens another Mart near the cursor; touching Marts merge and grow
+-* **Ctrl+Alt+Shift+M** toggles Mart Slide mode, where Mart accelerates to a higher speed and turns in broad arcs
++* **Ctrl+Alt+Shift+M** toggles Mart Slide mode (same as the tray menu item)
  * **Ctrl+Alt+Q** quits from anywhere
  * Mart won't hit while you're holding a mouse button (so he can't fling a window you're dragging)
  
 +## Slide mode
 +
-+**Ctrl+Alt+Shift+M** toggles Mart Slide. In slide mode Mart acts like a nextbot: he circles your cursor, stops for a beat to wind up, then locks on and charges. After a hit he circles again, and he won't lock on while the cursor is still flying around (wiggle it back under control first).
++Toggle it with **Ctrl+Alt+Shift+M** or from the tray menu. In slide mode Mart acts like a nextbot: he circles your cursor, stops for a beat to wind up, then locks on and charges. After a hit he circles again, and he won't lock on while the cursor is still flying around (wiggle it back under control first).
++
++With several Marts, **every** Mart switches to slide mode and runs its own circle / wind-up / charge cycle, and any of them can land the hit. Sliding Marts never merge; merging works as before when slide mode is off.
++
++## Audio
++
++Mart mixes his own sound (WASAPI) from clips embedded in the exe, so the tray menu's **Audio output device** dropdown can send it to any playback device. "System default" follows whatever Windows is currently using. The choice is remembered. If the saved device is unplugged, Mart falls back to the default until it comes back.
++
++If there's no sound, `%TEMP%\MartDesktopPet\audio.log` records what the audio setup did and the exact step/HRESULT where it failed. If WASAPI can't be opened at all, Mart falls back to plain waveOut on the default device.
++
++To change the clips, edit the MP3s in `assets/` and run `python tools/make_audio.py` (needs `pip install miniaudio`) to rebuild `assets/audio.bin`.
 +
  ## Tuning
  Everything is in `Config` at the top of `src/mart_sim.h`:
  launchSpeed, martMaxSpeed, martTurnRate, hitCooldown, brakePerWiggle, wiggleMinSpeed, ...
+@@ -31,9 +46,9 @@ launchSpeed, martMaxSpeed, martTurnRate, hitCooldown, brakePerWiggle, wiggleMinS
+ Linux (cross-compile):  `./build.sh`   (needs `mingw-w64`)
+ Windows (MSYS2/MinGW):
+     windres mart.rc -O coff -o build/mart_res.o
+-    g++ -std=c++17 -O2 -mwindows -static src/main.cpp build/mart_res.o -o build/Mart.exe -luser32 -lgdi32 -lshell32 -lwinmm -ladvapi32
++    g++ -std=c++17 -O2 -mwindows -static src/main.cpp build/mart_res.o -o build/Mart.exe -luser32 -lgdi32 -lshell32 -lwinmm -ladvapi32 -lole32
+ 
+-Tests (headless physics, any OS):  `g++ -std=c++17 tests/sim_test.cpp -o sim_test && ./sim_test`
++Tests (headless, any OS):  `g++ -std=c++17 tests/sim_test.cpp -o sim_test && ./sim_test`  and  `g++ -std=c++17 tests/mixer_test.cpp -o mixer_test && ./mixer_test`
+ 
+ Renderer stress benchmark (run from the repository root; reports simulation and 1080p render milliseconds per frame while scaling up to 16 extra Marts):  `g++ -O2 -std=c++17 tests/render_bench.cpp -o render_bench && ./render_bench`
+ 
+diff --git a/build.sh b/build.sh
+index a6b4713..7c62e00 100644
+--- a/build.sh
++++ b/build.sh
+@@ -7,6 +7,6 @@ mkdir -p build
+ PFX=x86_64-w64-mingw32
+ ${PFX}-windres mart.rc -O coff -o build/mart_res.o
+ ${PFX}-g++ -std=c++17 -O2 -Wall -Wextra -mwindows -static -static-libgcc -static-libstdc++ \
+-    src/main.cpp build/mart_res.o -o build/Mart.exe -luser32 -lgdi32 -lshell32 -lwinmm -ladvapi32
++    src/main.cpp build/mart_res.o -o build/Mart.exe -luser32 -lgdi32 -lshell32 -lwinmm -ladvapi32 -lole32
+ ${PFX}-strip build/Mart.exe
+ ls -la build/Mart.exe
 diff --git a/mart.rc b/mart.rc
-index 3651c16..8c00a10 100644
+index 3651c16..b7099ad 100644
 --- a/mart.rc
 +++ b/mart.rc
-@@ -4,3 +4,8 @@
+@@ -4,3 +4,6 @@
  2 RCDATA "assets/merge_frames.bin"
  3 RCDATA "assets/slide_frames.bin"
  1 ICON "mart_icon.ico"
-+// Audio is embedded as well and extracted to %TEMP% at launch (MCI needs a real file).
-+10 RCDATA "assets/MartLoop.mp3"
-+11 RCDATA "assets/MartKill.mp3"
-+12 RCDATA "assets/Mart_Merge.mp3"
-+13 RCDATA "assets/Mart_Slide_Loop.mp3"
++// Sound: 44.1 kHz stereo PCM for every clip (built by tools/make_audio.py). Mart mixes it itself, so the
++// tray menu can send it to any output device.
++20 RCDATA "assets/audio.bin"
 diff --git a/src/main.cpp b/src/main.cpp
-index 6883b55..7902a11 100644
+index 6883b55..3ef890c 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
-@@ -50,8 +50,10 @@ Sprite g_slideSprite;
+@@ -13,11 +13,15 @@
+ #include <windows.h>
+ #include <shellapi.h>
+ #include <mmsystem.h>
++#include <objbase.h>
+ 
++#include <cstdarg>
+ #include <cstdio>
+ #include <cstring>
++#include <string>
+ #include <vector>
+ 
++#include "mart_audio.h"
+ #include "mart_gfx.h"
+ 
+ using namespace mart;
+@@ -25,7 +29,8 @@ using namespace mart;
+ namespace {
+ 
+ constexpr UINT WM_TRAY = WM_APP + 1;
+-constexpr UINT ID_TOGGLE = 1001, ID_QUIT = 1002, ID_ADD_MART = 1003, ID_AUDIO = 1004;
++constexpr UINT ID_TOGGLE = 1001, ID_QUIT = 1002, ID_ADD_MART = 1003, ID_AUDIO = 1004, ID_SLIDE = 1005;
++constexpr UINT ID_AUDIO_DEFAULT = 2000, ID_AUDIO_DEV0 = 2001, ID_AUDIO_DEV_MAX = 2200;  // device submenu
+ constexpr int HOTKEY_QUIT = 1, HOTKEY_ADD_MART = 2, HOTKEY_SLIDE = 3;
+ constexpr const char* kClass = "MartOverlayWindow";
+ 
+@@ -49,9 +54,15 @@ Sprite g_mergeSprite;
+ Sprite g_slideSprite;
  Canvas g_canvas;
  Sim g_sim;
- char g_loopPath[MAX_PATH], g_slidePath[MAX_PATH], g_hitPath[MAX_PATH], g_mergePath[MAX_PATH];
+-char g_loopPath[MAX_PATH], g_slidePath[MAX_PATH], g_hitPath[MAX_PATH], g_mergePath[MAX_PATH];
 -bool g_loopOpen = false, g_slideOpen = false;
 -bool g_wasSliding = false;
 +// Audio runs on its own thread (see audioThreadProc). The render loop only flips these flags.
 +volatile LONG g_audioWanted = 0, g_slideWanted = 0, g_hitFlag = 0, g_mergeFlag = 0;
 +volatile LONG g_quitAudio = 0, g_loopVolume = 180;
 +HANDLE g_audioThread = nullptr, g_audioEvent = nullptr;
++volatile LONG g_deviceGen = 0;             // bumped whenever the user picks another output device
++std::wstring g_audioDeviceId;              // "" = system default; guarded by g_audioLock
++CRITICAL_SECTION g_audioLock;
++AudioBank g_bank;                          // PCM for all sounds, straight out of the exe's resources
++std::vector<AudioDevice> g_menuDevices;    // devices shown in the tray menu the last time it opened
  
  bool loadSprite(int id, Sprite& sprite) {
      HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(id), reinterpret_cast<LPCSTR>(RT_RCDATA));
-@@ -63,7 +65,44 @@ bool loadSprite(int id, Sprite& sprite) {
+@@ -63,41 +74,6 @@ bool loadSprite(int id, Sprite& sprite) {
      return p && parseSprite(static_cast<const uint8_t*>(p), n, sprite);
  }
  
-+// Writes embedded resource `id` to %TEMP%\\MartDesktopPet\\<name> and returns true on success.
-+bool extractAsset(int id, const char* name, char* out) {
-+    HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(id), reinterpret_cast<LPCSTR>(RT_RCDATA));
-+    if (!r) return false;
-+    HGLOBAL h = LoadResource(nullptr, r);
-+    const void* p = h ? LockResource(h) : nullptr;
-+    DWORD n = SizeofResource(nullptr, r);
-+    if (!p || !n) return false;
-+
-+    char dir[MAX_PATH];
-+    DWORD len = GetTempPathA(MAX_PATH, dir);
-+    if (!len || len > MAX_PATH - 32) return false;
-+    std::strcat(dir, "MartDesktopPet");
-+    CreateDirectoryA(dir, nullptr);
-+    std::snprintf(out, MAX_PATH, "%s\\%s", dir, name);
-+
-+    // Skip rewriting if an identical-size copy is already there.
-+    WIN32_FILE_ATTRIBUTE_DATA fa;
-+    if (GetFileAttributesExA(out, GetFileExInfoStandard, &fa) && fa.nFileSizeHigh == 0 &&
-+        fa.nFileSizeLow == n) return true;
-+
-+    HANDLE f = CreateFileA(out, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
-+                           FILE_ATTRIBUTE_NORMAL, nullptr);
-+    if (f == INVALID_HANDLE_VALUE) return false;
-+    DWORD written = 0;
-+    BOOL ok = WriteFile(f, p, n, &written, nullptr);
-+    CloseHandle(f);
-+    return ok && written == n;
-+}
-+
- void assetPath(char* out, const char* name) {
-+    static const struct { const char* name; int id; } kEmbedded[] = {
-+        {"MartLoop.mp3", 10}, {"MartKill.mp3", 11},
-+        {"Mart_Merge.mp3", 12}, {"Mart_Slide_Loop.mp3", 13},
-+    };
-+    for (const auto& e : kEmbedded)
-+        if (std::strcmp(e.name, name) == 0 && extractAsset(e.id, name, out)) return;
-+
-     char exeDir[MAX_PATH];
-     GetModuleFileNameA(nullptr, exeDir, MAX_PATH);
-     char* slash = std::strrchr(exeDir, '\\');
-@@ -92,12 +131,6 @@ bool openLoop(const char* alias, const char* path) {
-     return mciSendStringA(cmd, nullptr, 0, nullptr) == 0;
- }
- 
+-void assetPath(char* out, const char* name) {
+-    char exeDir[MAX_PATH];
+-    GetModuleFileNameA(nullptr, exeDir, MAX_PATH);
+-    char* slash = std::strrchr(exeDir, '\\');
+-    if (slash) slash[1] = '\0';
+-    std::snprintf(out, MAX_PATH, "%sassets\\%s", exeDir, name);
+-    if (GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES) return;
+-
+-    // The distributed executable lives in build/, while source assets live in
+-    // the project-level assets/ directory. Also support assets beside the exe.
+-    slash = std::strrchr(exeDir, '\\');
+-    if (slash && slash > exeDir + 2) *slash = '\0';
+-    slash = std::strrchr(exeDir, '\\');
+-    if (slash) slash[1] = '\0';
+-    std::snprintf(out, MAX_PATH, "%sassets\\%s", exeDir, name);
+-}
+-
+-bool openLoop(const char* alias, const char* path) {
+-    char cmd[2 * MAX_PATH + 80];
+-    const char* type = std::strstr(path, ".mp3") ? " type mpegvideo" : "";
+-    std::snprintf(cmd, sizeof(cmd), "open \"%s\"%s alias %s", path, type, alias);
+-    if (mciSendStringA(cmd, nullptr, 0, nullptr) != 0) return false;
+-    std::snprintf(cmd, sizeof(cmd), "setaudio %s volume to %d", alias,
+-                  std::strcmp(alias, "martloop") == 0 ? 180 : 800);
+-    mciSendStringA(cmd, nullptr, 0, nullptr);
+-    std::snprintf(cmd, sizeof(cmd), "play %s repeat", alias);
+-    return mciSendStringA(cmd, nullptr, 0, nullptr) == 0;
+-}
+-
 -void setLoopVolume(const char* alias, int volume) {
 -    char cmd[96];
 -    std::snprintf(cmd, sizeof(cmd), "setaudio %s volume to %d", alias, volume);
@@ -101,103 +158,221 @@ index 6883b55..7902a11 100644
  bool loadAudioPreference() {
      DWORD enabled = 1, bytes = sizeof(enabled);
      DWORD type = 0;
-@@ -116,15 +149,89 @@ void saveAudioPreference(bool enabled) {
+@@ -116,15 +92,204 @@ void saveAudioPreference(bool enabled) {
      RegCloseKey(key);
  }
  
 -void playOnce(const char* alias, const char* path) {
-+// Opens a one-shot sound and leaves it paused at the start, ready for "play ... from 0".
-+bool openOneShot(const char* alias, const char* path) {
-     char cmd[2 * MAX_PATH + 80];
+-    char cmd[2 * MAX_PATH + 80];
 -    std::snprintf(cmd, sizeof(cmd), "close %s", alias);
 -    mciSendStringA(cmd, nullptr, 0, nullptr);
-     const char* type = std::strstr(path, ".mp3") ? " type mpegvideo" : "";
-     std::snprintf(cmd, sizeof(cmd), "open \"%s\"%s alias %s", path, type, alias);
+-    const char* type = std::strstr(path, ".mp3") ? " type mpegvideo" : "";
+-    std::snprintf(cmd, sizeof(cmd), "open \"%s\"%s alias %s", path, type, alias);
 -    if (mciSendStringA(cmd, nullptr, 0, nullptr) != 0) return;
 -    std::snprintf(cmd, sizeof(cmd), "play %s", alias);
 -    mciSendStringA(cmd, nullptr, 0, nullptr);
-+    return mciSendStringA(cmd, nullptr, 0, nullptr) == 0;
++// ---- Audio log ----------------------------------------------------------------------
++// %TEMP%\MartDesktopPet\audio.log: what the audio setup did and where it failed. Only written on
++// events (open / close / errors), never per frame, and capped so it can't grow.
++FILE* g_audioLog = nullptr;
++ULONGLONG g_audioLogT0 = 0;
++int g_audioLogLines = 0;
++
++void audioLogOpen() {
++    wchar_t dir[MAX_PATH];
++    DWORD n = GetTempPathW(MAX_PATH, dir);
++    if (!n || n > MAX_PATH - 40) return;
++    wcscat(dir, L"MartDesktopPet");
++    CreateDirectoryW(dir, nullptr);
++    wcscat(dir, L"\\audio.log");
++    g_audioLog = _wfopen(dir, L"w");
++    g_audioLogT0 = GetTickCount64();
 +}
 +
-+void closeAllAudio() {
-+    mciSendStringA("close martloop", nullptr, 0, nullptr);
-+    mciSendStringA("close martslide", nullptr, 0, nullptr);
-+    mciSendStringA("close marthit", nullptr, 0, nullptr);
-+    mciSendStringA("close martmerge", nullptr, 0, nullptr);
++void audioLog(const char* fmt, ...) {
++    if (!g_audioLog || g_audioLogLines >= 300) return;
++    ++g_audioLogLines;
++    fprintf(g_audioLog, "[%7.2fs] ", (double)(GetTickCount64() - g_audioLogT0) / 1000.0);
++    va_list ap;
++    va_start(ap, fmt);
++    vfprintf(g_audioLog, fmt, ap);
++    va_end(ap);
++    fputc('\n', g_audioLog);
++    fflush(g_audioLog);
 +}
 +
-+// Every MCI call lives here. Opening an MP3 through MCI's MPEG decoder is slow, and doing it on
-+// the render thread (the old playOnce: close + open + play on every hit) froze the overlay for a
-+// moment whenever Mart touched the cursor. Now the one-shots are opened once up front and a hit
-+// is just "play from 0" on this thread.
++std::string narrow(const std::wstring& w) {
++    if (w.empty()) return "";
++    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
++    std::string s((size_t)n, '\0');
++    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
++    return s;
++}
++
++std::wstring loadAudioDevicePreference() {
++    wchar_t buf[512] = {};
++    DWORD bytes = sizeof(buf) - sizeof(wchar_t);
++    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\MartDesktopPet", L"AudioDevice", RRF_RT_REG_SZ, nullptr,
++                     buf, &bytes) != ERROR_SUCCESS) return L"";
++    return buf;
++}
++
++void saveAudioDevicePreference(const std::wstring& id) {
++    HKEY key;
++    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\MartDesktopPet", 0, nullptr, 0, KEY_SET_VALUE, nullptr,
++                        &key, nullptr) != ERROR_SUCCESS) return;
++    RegSetValueExW(key, L"AudioDevice", 0, REG_SZ, reinterpret_cast<const BYTE*>(id.c_str()),
++                   (DWORD)((id.size() + 1) * sizeof(wchar_t)));
++    RegCloseKey(key);
++}
++
++std::wstring currentAudioDevice() {
++    EnterCriticalSection(&g_audioLock);
++    std::wstring id = g_audioDeviceId;
++    LeaveCriticalSection(&g_audioLock);
++    return id;
++}
++
++// id == "" means "follow the system default device".
++void setAudioDevice(const std::wstring& id) {
++    EnterCriticalSection(&g_audioLock);
++    g_audioDeviceId = id;
++    LeaveCriticalSection(&g_audioLock);
++    InterlockedIncrement(&g_deviceGen);
++    saveAudioDevicePreference(id);
++    if (g_audioEvent) SetEvent(g_audioEvent);
++}
++
++// All audio work lives on this thread: the render loop only flips the flags above. It mixes the
++// embedded PCM itself and plays it through WASAPI on whichever output device the user picked.
 +DWORD WINAPI audioThreadProc(LPVOID) {
-+    bool opened = false, loopOpen = false, hitOpen = false, mergeOpen = false, slideOpen = false;
-+    LONG curVol = -1;
++    HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
++    audioLog("audio thread started (CoInitializeEx = 0x%08lX)", (unsigned long)comHr);
++    Mixer mixer;
++    mixer.setBank(g_bank);
++    AudioOutput wasapi;
++    WaveOutput wave;  // safety net, only used if WASAPI can't be opened
++    LONG seenGen = -1;
++    // 64-bit tick counts: the old 32-bit GetTickCount() compare went negative after ~25 days of
++    // uptime and the device was then never opened. 0 means "due right away".
++    ULONGLONG retryAt = 0, followAt = 0;
++    std::string lastFailure;
++
++    auto anyOpen = [&] { return wasapi.isOpen() || wave.isOpen(); };
++    auto closeAll = [&] { wasapi.close(); wave.close(); };
++    auto openWasapi = [&](const std::wstring& id) {
++        if (wasapi.open(id)) {
++            audioLog("WASAPI open OK: device %s, buffer %u frames", id.empty() ? "<system default>" : narrow(id).c_str(),
++                     (unsigned)wasapi.bufferFrames());
++            return true;
++        }
++        char msg[160];
++        std::snprintf(msg, sizeof(msg), "%s failed: 0x%08lX", wasapi.lastStage(), (unsigned long)wasapi.lastHr());
++        if (lastFailure != msg) { lastFailure = msg; audioLog("WASAPI open (%s) %s", id.empty() ? "default" : "selected device", msg); }
++        return false;
++    };
++
 +    while (!g_quitAudio) {
-+        WaitForSingleObject(g_audioEvent, 25);
++        const bool wanted = g_audioWanted != 0;
++        WaitForSingleObject(g_audioEvent, (wanted && anyOpen()) ? 8 : 100);
 +        if (g_quitAudio) break;
 +
-+        const bool wanted = g_audioWanted != 0;
-+        if (wanted && !opened) {
-+            loopOpen = openLoop("martloop", g_loopPath);
-+            hitOpen = openOneShot("marthit", g_hitPath);
-+            mergeOpen = openOneShot("martmerge", g_mergePath);
-+            opened = true;
-+            curVol = -1;
-+        } else if (!wanted && opened) {
-+            closeAllAudio();
-+            opened = loopOpen = hitOpen = mergeOpen = slideOpen = false;
-+        }
-+        if (!opened) {  // audio is off: swallow any queued one-shots
++        if (!wanted) {  // audio off: release the device entirely
++            if (anyOpen()) { closeAll(); mixer.reset(); audioLog("audio switched off: output released"); }
 +            InterlockedExchange(&g_hitFlag, 0);
 +            InterlockedExchange(&g_mergeFlag, 0);
 +            continue;
 +        }
 +
-+        const bool slideWanted = g_slideWanted != 0;
-+        if (slideWanted && !slideOpen) {
-+            slideOpen = openLoop("martslide", g_slidePath);
-+        } else if (!slideWanted && slideOpen) {
-+            mciSendStringA("close martslide", nullptr, 0, nullptr);
-+            slideOpen = false;
++        const ULONGLONG now = GetTickCount64();
++        const LONG gen = g_deviceGen;
++        if (anyOpen() && gen != seenGen) { closeAll(); audioLog("output device changed by the user"); }
++
++        if (!wasapi.isOpen() && now >= retryAt) {
++            const std::wstring id = currentAudioDevice();
++            // a saved device that is unplugged / disabled falls back to the system default
++            bool ok = openWasapi(id);
++            if (!ok && !id.empty()) ok = openWasapi(L"");
++            seenGen = gen;
++            if (ok) {
++                wave.close();
++                followAt = now + 1500;
++            } else {
++                if (!wave.isOpen()) {
++                    if (wave.open()) audioLog("fallback: waveOut (default device) is playing instead");
++                    else audioLog("fallback: waveOut also failed (MMRESULT %u): no sound output available", (unsigned)wave.lastMm());
++                }
++                retryAt = now + 5000;  // keep trying to get WASAPI back
++            }
++        }
++        if (!anyOpen()) {
++            InterlockedExchange(&g_hitFlag, 0);
++            InterlockedExchange(&g_mergeFlag, 0);
++            continue;
 +        }
 +
-+        const LONG vol = g_loopVolume;
-+        if (loopOpen && vol != curVol) {
-+            char cmd[96];
-+            std::snprintf(cmd, sizeof(cmd), "setaudio martloop volume to %ld", (long)vol);
-+            mciSendStringA(cmd, nullptr, 0, nullptr);
-+            curVol = vol;
++        // "System default" keeps following the default device if Windows switches it (headphones plugged in...)
++        if (wasapi.isOpen() && now >= followAt) {
++            followAt = now + 1500;
++            if (currentAudioDevice().empty()) {
++                const std::wstring def = defaultAudioDeviceId();
++                if (!def.empty() && def != wasapi.deviceId()) {
++                    audioLog("system default device changed: following it");
++                    wasapi.close();
++                    continue;
++                }
++            }
 +        }
 +
-+        if (InterlockedExchange(&g_hitFlag, 0) && hitOpen)
-+            mciSendStringA("play marthit from 0", nullptr, 0, nullptr);
-+        if (InterlockedExchange(&g_mergeFlag, 0) && mergeOpen)
-+            mciSendStringA("play martmerge from 0", nullptr, 0, nullptr);
++        mixer.setLoopGain((float)g_loopVolume / 1000.f);
++        mixer.setSlide(g_slideWanted != 0);
++        if (InterlockedExchange(&g_hitFlag, 0)) mixer.trigger(Mixer::Hit);
++        if (InterlockedExchange(&g_mergeFlag, 0)) mixer.trigger(Mixer::Merge);
++        const bool ok = wasapi.isOpen() ? wasapi.pump(mixer) : wave.pump(mixer);
++        if (!ok) {  // device vanished / format changed: reopen shortly
++            if (wasapi.isOpen()) audioLog("WASAPI stream lost (%s: 0x%08lX), reopening", wasapi.lastStage(), (unsigned long)wasapi.lastHr());
++            else audioLog("waveOut stream lost (MMRESULT %u), reopening", (unsigned)wave.lastMm());
++            closeAll();
++            retryAt = now + 300;
++        }
 +    }
-+    closeAllAudio();
++    closeAll();
++    CoUninitialize();
 +    return 0;
 +}
 +
 +void startAudio() {
++    InitializeCriticalSection(&g_audioLock);
++    audioLogOpen();
++    g_audioDeviceId = loadAudioDevicePreference();
++    if (HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(20), reinterpret_cast<LPCSTR>(RT_RCDATA))) {
++        HGLOBAL h = LoadResource(nullptr, r);
++        const void* p = h ? LockResource(h) : nullptr;
++        if (p) g_bank = parseAudioBank(static_cast<const uint8_t*>(p), SizeofResource(nullptr, r));
++    }
++    audioLog("Mart audio: bank %s (loop %zu, hit %zu, merge %zu, slide %zu frames), audio %s, saved device \"%s\"",
++             g_bank.ok ? "OK" : "FAILED TO LOAD", g_bank.clip[0].frames, g_bank.clip[1].frames,
++             g_bank.clip[2].frames, g_bank.clip[3].frames, g_audioEnabled ? "on" : "off",
++             narrow(g_audioDeviceId).c_str());
 +    g_audioWanted = g_audioEnabled ? 1 : 0;
 +    g_slideWanted = g_sim.slideMode ? 1 : 0;
 +    g_audioEvent = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-+    if (g_audioEvent) g_audioThread = CreateThread(nullptr, 0, audioThreadProc, nullptr, 0, nullptr);
++    if (g_bank.ok && g_audioEvent) g_audioThread = CreateThread(nullptr, 0, audioThreadProc, nullptr, 0, nullptr);
 +}
 +
 +void stopAudio() {
-+    if (!g_audioThread) return;
-+    InterlockedExchange(&g_quitAudio, 1);
-+    SetEvent(g_audioEvent);
-+    WaitForSingleObject(g_audioThread, 2000);
-+    CloseHandle(g_audioThread);
-+    CloseHandle(g_audioEvent);
-+    g_audioThread = g_audioEvent = nullptr;
++    if (g_audioThread) {
++        InterlockedExchange(&g_quitAudio, 1);
++        SetEvent(g_audioEvent);
++        WaitForSingleObject(g_audioThread, 2000);
++        CloseHandle(g_audioThread);
++        g_audioThread = nullptr;
++    }
++    if (g_audioEvent) { CloseHandle(g_audioEvent); g_audioEvent = nullptr; }
  }
  
  void updateAudio(bool hit, bool merged, V2 cursor) {
-@@ -132,36 +239,20 @@ void updateAudio(bool hit, bool merged, V2 cursor) {
+@@ -132,36 +297,20 @@ void updateAudio(bool hit, bool merged, V2 cursor) {
      float dist = (cursor - g_sim.bodyCenter()).len();
      float reach = g_sim.drawH() * 3.2f;
      float proximity = clampf(1.f - dist / reach, 0.f, 1.f);
@@ -242,7 +417,84 @@ index 6883b55..7902a11 100644
  }
  
  void destroySurface() {
-@@ -405,7 +496,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
+@@ -298,11 +447,35 @@ void addTrayIcon() {
+     Shell_NotifyIconA(NIM_ADD, &g_nid);
+ }
+ 
++std::wstring menuLabel(std::wstring name) {  // '&' would be read as an accelerator marker
++    for (size_t i = 0; i < name.size(); ++i)
++        if (name[i] == L'&') name.insert(i++, 1, L'&');
++    return name;
++}
++
+ void showTrayMenu() {
+     HMENU m = CreatePopupMenu();
+     AppendMenuA(m, MF_STRING | (g_hitsEnabled ? MF_CHECKED : 0), ID_TOGGLE, "Mart hits the cursor");
++    AppendMenuA(m, MF_STRING | (g_sim.slideMode ? MF_CHECKED : 0), ID_SLIDE, "Mart Slide  (Ctrl+Alt+Shift+M)");
+     AppendMenuA(m, MF_STRING, ID_ADD_MART, "Open another Mart  (Ctrl+Alt+M)");
++    AppendMenuA(m, MF_SEPARATOR, 0, nullptr);
+     AppendMenuA(m, MF_STRING | (g_audioEnabled ? MF_CHECKED : 0), ID_AUDIO, "Audio");
++
++    // Audio output device dropdown: "System default" + every active playback device
++    HMENU dm = CreatePopupMenu();
++    g_menuDevices = listAudioDevices();
++    if (g_menuDevices.size() > ID_AUDIO_DEV_MAX - ID_AUDIO_DEV0) g_menuDevices.resize(ID_AUDIO_DEV_MAX - ID_AUDIO_DEV0);
++    const std::wstring selected = currentAudioDevice();
++    bool selectedExists = false;
++    for (const AudioDevice& d : g_menuDevices) selectedExists |= (d.id == selected);
++    AppendMenuW(dm, MF_STRING | ((selected.empty() || !selectedExists) ? MF_CHECKED : 0), ID_AUDIO_DEFAULT,
++                L"System default");
++    if (!g_menuDevices.empty()) AppendMenuW(dm, MF_SEPARATOR, 0, nullptr);
++    for (size_t i = 0; i < g_menuDevices.size(); ++i)
++        AppendMenuW(dm, MF_STRING | (g_menuDevices[i].id == selected ? MF_CHECKED : 0),
++                    (UINT_PTR)(ID_AUDIO_DEV0 + i), menuLabel(g_menuDevices[i].name).c_str());
++    AppendMenuW(m, MF_STRING | MF_POPUP | (g_audioEnabled ? 0 : MF_GRAYED), (UINT_PTR)dm, L"Audio output device");
++
+     AppendMenuA(m, MF_SEPARATOR, 0, nullptr);
+     AppendMenuA(m, MF_STRING, ID_QUIT, "Quit Mart  (Ctrl+Alt+Q)");
+     POINT pt;
+@@ -310,7 +483,7 @@ void showTrayMenu() {
+     SetForegroundWindow(g_hwnd);
+     TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, nullptr);
+     PostMessage(g_hwnd, WM_NULL, 0, 0);
+-    DestroyMenu(m);
++    DestroyMenu(m);  // also destroys the device submenu
+ }
+ 
+ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+@@ -328,6 +501,12 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+             if (LOWORD(wp) == ID_TOGGLE) g_hitsEnabled = !g_hitsEnabled;
+             else if (LOWORD(wp) == ID_ADD_MART) { POINT p; GetCursorPos(&p); g_sim.addMart(V2((float)p.x, (float)p.y - g_sim.drawH())); }
+             else if (LOWORD(wp) == ID_AUDIO) setAudioEnabled(!g_audioEnabled);
++            else if (LOWORD(wp) == ID_SLIDE) g_sim.slideMode = !g_sim.slideMode;
++            else if (LOWORD(wp) == ID_AUDIO_DEFAULT) setAudioDevice(L"");
++            else if (LOWORD(wp) >= ID_AUDIO_DEV0 && LOWORD(wp) < ID_AUDIO_DEV_MAX) {
++                size_t i = LOWORD(wp) - ID_AUDIO_DEV0;
++                if (i < g_menuDevices.size()) setAudioDevice(g_menuDevices[i].id);
++            }
+             else if (LOWORD(wp) == ID_QUIT) g_running = false;
+             return 0;
+         case WM_DISPLAYCHANGE:
+@@ -362,6 +541,7 @@ double nowSeconds() {
+ 
+ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
+     makeDpiAware();
++    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // device list for the tray menu
+     if (cmdLine && std::strstr(cmdLine, "--full")) g_fullUpdate = true;
+ 
+     if (!loadSprite(1, g_sprite) || !loadSprite(2, g_mergeSprite) || !loadSprite(3, g_slideSprite)) {
+@@ -391,10 +571,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
+     RegisterHotKey(g_hwnd, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q');
+     RegisterHotKey(g_hwnd, HOTKEY_ADD_MART, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M');
+     RegisterHotKey(g_hwnd, HOTKEY_SLIDE, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'M');
+-    assetPath(g_loopPath, "MartLoop.mp3");
+-    assetPath(g_hitPath, "MartKill.mp3");
+-    assetPath(g_mergePath, "Mart_Merge.mp3");
+-    assetPath(g_slidePath, "Mart_Slide_Loop.mp3");
+     g_audioEnabled = loadAudioPreference();
+     g_icon = makeIcon();
+     addTrayIcon();
+@@ -405,7 +581,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
      GetCursorPos(&cp);
      float scale = clampf((float)GetSystemMetrics(SM_CYSCREEN) / 1080.f, 0.6f, 3.f);
      g_sim.init(scale, monitorRectAt(cp), cp.x, cp.y, (float)g_sprite.w / (float)g_sprite.h);
@@ -251,7 +503,7 @@ index 6883b55..7902a11 100644
  
      double prev = nowSeconds(), lastTopmost = prev;
      bool firstFrame = true;
-@@ -484,10 +575,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
+@@ -484,10 +660,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
      UnregisterHotKey(g_hwnd, HOTKEY_QUIT);
      UnregisterHotKey(g_hwnd, HOTKEY_ADD_MART);
      UnregisterHotKey(g_hwnd, HOTKEY_SLIDE);
@@ -260,11 +512,278 @@ index 6883b55..7902a11 100644
 -    mciSendStringA("close marthit", nullptr, 0, nullptr);
 -    mciSendStringA("close martmerge", nullptr, 0, nullptr);
 +    stopAudio();
++    CoUninitialize();
      DestroyWindow(g_hwnd);
      destroySurface();
      if (g_icon) DestroyIcon(g_icon);
+diff --git a/src/mart_audio.h b/src/mart_audio.h
+new file mode 100644
+index 0000000..7eb7446
+--- /dev/null
++++ b/src/mart_audio.h
+@@ -0,0 +1,260 @@
++// Windows audio output for Mart: lists playback devices and plays the Mixer's output on a chosen
++// one through WASAPI (shared mode, timer-driven). MCI can only play to the system default device,
++// so this is what makes the tray "Audio output device" menu possible.
++#pragma once
++#ifndef _WIN32
++#error "mart_audio.h is Windows-only"
++#endif
++#include <windows.h>
++#include <mmsystem.h>
++#include <audioclient.h>
++#include <mmdeviceapi.h>
++#include <propidl.h>
++
++#include <string>
++#include <vector>
++
++#include "mart_mixer.h"
++
++namespace mart {
++
++namespace wasapi_ids {
++// Spelled out here so linking doesn't depend on which uuid libs a given MinGW ships.
++const GUID kClsidMMDeviceEnumerator = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
++const GUID kIidIMMDeviceEnumerator = {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}};
++const GUID kIidIAudioClient = {0x1CB9AD4C, 0xDBFA, 0x4C32, {0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}};
++const GUID kIidIAudioRenderClient = {0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xDD, 0xDC, 0xDC, 0xF1, 0xFC, 0x15}};
++// PKEY_Device_FriendlyName
++const PROPERTYKEY kPkeyFriendlyName = {{0xA45C254E, 0xDF1C, 0x4EFD, {0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0}}, 14};
++}  // namespace wasapi_ids
++
++template <class T> inline void comRelease(T*& p) {
++    if (p) { p->Release(); p = nullptr; }
++}
++
++struct AudioDevice {
++    std::wstring id;    // stable endpoint id (what we store in the registry)
++    std::wstring name;  // friendly name, e.g. "Speakers (Realtek(R) Audio)"
++};
++
++inline IMMDeviceEnumerator* createEnumerator(HRESULT* hrOut = nullptr) {
++    IMMDeviceEnumerator* en = nullptr;
++    HRESULT hr = CoCreateInstance(wasapi_ids::kClsidMMDeviceEnumerator, nullptr, CLSCTX_ALL,
++                                  wasapi_ids::kIidIMMDeviceEnumerator, reinterpret_cast<void**>(&en));
++    if (hrOut) *hrOut = hr;
++    return FAILED(hr) ? nullptr : en;
++}
++
++// Needs COM initialised on the calling thread.
++inline std::vector<AudioDevice> listAudioDevices() {
++    std::vector<AudioDevice> out;
++    IMMDeviceEnumerator* en = createEnumerator();
++    if (!en) return out;
++    IMMDeviceCollection* col = nullptr;
++    if (SUCCEEDED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) && col) {
++        UINT n = 0;
++        col->GetCount(&n);
++        for (UINT i = 0; i < n; ++i) {
++            IMMDevice* dev = nullptr;
++            if (FAILED(col->Item(i, &dev)) || !dev) continue;
++            AudioDevice d;
++            LPWSTR id = nullptr;
++            if (SUCCEEDED(dev->GetId(&id)) && id) { d.id = id; CoTaskMemFree(id); }
++            IPropertyStore* ps = nullptr;
++            if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps)) && ps) {
++                PROPVARIANT pv;
++                PropVariantInit(&pv);
++                if (SUCCEEDED(ps->GetValue(wasapi_ids::kPkeyFriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal)
++                    d.name = pv.pwszVal;
++                PropVariantClear(&pv);
++                comRelease(ps);
++            }
++            if (d.name.empty()) d.name = d.id;
++            if (!d.id.empty()) out.push_back(std::move(d));
++            comRelease(dev);
++        }
++        comRelease(col);
++    }
++    comRelease(en);
++    return out;
++}
++
++inline std::wstring defaultAudioDeviceId() {
++    std::wstring id;
++    IMMDeviceEnumerator* en = createEnumerator();
++    if (!en) return id;
++    IMMDevice* dev = nullptr;
++    if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) && dev) {
++        LPWSTR s = nullptr;
++        if (SUCCEEDED(dev->GetId(&s)) && s) { id = s; CoTaskMemFree(s); }
++        comRelease(dev);
++    }
++    comRelease(en);
++    return id;
++}
++
++class AudioOutput {
++public:
++    ~AudioOutput() { close(); }
++
++    bool isOpen() const { return client_ != nullptr; }
++    const std::wstring& deviceId() const { return deviceId_; }
++    UINT32 bufferFrames() const { return bufFrames_; }
++    // What went wrong the last time open()/pump() failed (for the audio log).
++    const char* lastStage() const { return stage_; }
++    HRESULT lastHr() const { return hr_; }
++
++    // `id` empty = the system default device. Needs COM initialised on this thread.
++    bool open(const std::wstring& id) {
++        close();
++        HRESULT hr = S_OK;
++        IMMDeviceEnumerator* en = createEnumerator(&hr);
++        if (!en) return fail("CoCreateInstance(MMDeviceEnumerator)", hr);
++        IMMDevice* dev = nullptr;
++        hr = id.empty() ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev) : en->GetDevice(id.c_str(), &dev);
++        comRelease(en);
++        if (FAILED(hr) || !dev) return fail(id.empty() ? "GetDefaultAudioEndpoint" : "GetDevice", FAILED(hr) ? hr : E_FAIL);
++
++        LPWSTR realId = nullptr;
++        if (SUCCEEDED(dev->GetId(&realId)) && realId) { deviceId_ = realId; CoTaskMemFree(realId); }
++
++        hr = dev->Activate(wasapi_ids::kIidIAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client_));
++        comRelease(dev);
++        if (FAILED(hr) || !client_) return fail("IMMDevice::Activate(IAudioClient)", FAILED(hr) ? hr : E_FAIL);
++
++        // We always produce 44.1 kHz / 16-bit / stereo; the shared-mode engine converts it for the device.
++        WAVEFORMATEX fmt{};
++        fmt.wFormatTag = WAVE_FORMAT_PCM;
++        fmt.nChannels = 2;
++        fmt.nSamplesPerSec = kAudioRate;
++        fmt.wBitsPerSample = 16;
++        fmt.nBlockAlign = 4;
++        fmt.nAvgBytesPerSec = kAudioRate * 4;
++        hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
++                                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
++                                 2000000 /* 200 ms in 100-ns units */, 0, &fmt, nullptr);
++        if (FAILED(hr)) return fail("IAudioClient::Initialize", hr);
++        hr = client_->GetBufferSize(&bufFrames_);
++        if (FAILED(hr) || bufFrames_ == 0) return fail("IAudioClient::GetBufferSize", FAILED(hr) ? hr : E_FAIL);
++        hr = client_->GetService(wasapi_ids::kIidIAudioRenderClient, reinterpret_cast<void**>(&render_));
++        if (FAILED(hr) || !render_) return fail("IAudioClient::GetService(IAudioRenderClient)", FAILED(hr) ? hr : E_FAIL);
++        started_ = false;
++        return true;
++    }
++
++    void close() {
++        if (client_ && started_) client_->Stop();
++        comRelease(render_);
++        comRelease(client_);
++        started_ = false;
++        bufFrames_ = 0;
++        deviceId_.clear();
++    }
++
++    // Tops the device buffer up to ~50 ms with fresh mixer output. Call every few ms.
++    // Returns false if the device went away (unplugged, disabled, format change): close() and reopen.
++    bool pump(Mixer& mixer) {
++        if (!client_ || !render_) return false;
++        UINT32 padding = 0;
++        HRESULT hr = client_->GetCurrentPadding(&padding);
++        if (FAILED(hr)) { stage_ = "GetCurrentPadding"; hr_ = hr; return false; }
++        const UINT32 target = kAudioRate / 20;  // 50 ms: low enough that a hit sound feels instant
++        if (padding < target) {
++            UINT32 n = target - padding;
++            if (n > bufFrames_ - padding) n = bufFrames_ - padding;
++            if (n > 0) {
++                BYTE* p = nullptr;
++                hr = render_->GetBuffer(n, &p);
++                if (FAILED(hr) || !p) { stage_ = "GetBuffer"; hr_ = FAILED(hr) ? hr : E_FAIL; return false; }
++                mixer.mix(reinterpret_cast<int16_t*>(p), n);
++                hr = render_->ReleaseBuffer(n, 0);
++                if (FAILED(hr)) { stage_ = "ReleaseBuffer"; hr_ = hr; return false; }
++            }
++        }
++        if (!started_) {  // start only after the first fill, so we never begin on an empty buffer
++            hr = client_->Start();
++            if (FAILED(hr)) { stage_ = "IAudioClient::Start"; hr_ = hr; return false; }
++            started_ = true;
++        }
++        return true;
++    }
++
++private:
++    bool fail(const char* stage, HRESULT hr) {
++        stage_ = stage;
++        hr_ = hr;
++        close();
++        return false;
++    }
++
++    const char* stage_ = "";
++    HRESULT hr_ = S_OK;
++    IAudioClient* client_ = nullptr;
++    IAudioRenderClient* render_ = nullptr;
++    UINT32 bufFrames_ = 0;
++    bool started_ = false;
++    std::wstring deviceId_;
++};
++
++// Safety net: the same mixer output through the old WinMM waveOut API on the default device. It is
++// used only if WASAPI refuses to open, so there is still sound on machines with a flaky audio stack.
++class WaveOutput {
++public:
++    ~WaveOutput() { close(); }
++    bool isOpen() const { return h_ != nullptr; }
++    MMRESULT lastMm() const { return mm_; }
++
++    bool open() {
++        close();
++        WAVEFORMATEX fmt{};
++        fmt.wFormatTag = WAVE_FORMAT_PCM;
++        fmt.nChannels = 2;
++        fmt.nSamplesPerSec = kAudioRate;
++        fmt.wBitsPerSample = 16;
++        fmt.nBlockAlign = 4;
++        fmt.nAvgBytesPerSec = kAudioRate * 4;
++        mm_ = waveOutOpen(&h_, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL);
++        if (mm_ != MMSYSERR_NOERROR) { h_ = nullptr; return false; }
++        for (int i = 0; i < kBufs; ++i) {
++            data_[i].assign((size_t)kFrames * 2, 0);
++            hdr_[i] = WAVEHDR{};
++            hdr_[i].lpData = reinterpret_cast<LPSTR>(data_[i].data());
++            hdr_[i].dwBufferLength = kFrames * 4;
++            mm_ = waveOutPrepareHeader(h_, &hdr_[i], sizeof(WAVEHDR));
++            if (mm_ != MMSYSERR_NOERROR) { close(); return false; }
++            prepared_ = i + 1;
++        }
++        return true;
++    }
++
++    void close() {
++        if (!h_) return;
++        waveOutReset(h_);
++        for (int i = 0; i < prepared_; ++i) waveOutUnprepareHeader(h_, &hdr_[i], sizeof(WAVEHDR));
++        prepared_ = 0;
++        waveOutClose(h_);
++        h_ = nullptr;
++    }
++
++    // Refills every buffer the driver has finished with (4 x 15 ms queued).
++    bool pump(Mixer& mixer) {
++        if (!h_) return false;
++        for (int i = 0; i < kBufs; ++i) {
++            if (hdr_[i].dwFlags & WHDR_INQUEUE) continue;
++            mixer.mix(data_[i].data(), kFrames);
++            mm_ = waveOutWrite(h_, &hdr_[i], sizeof(WAVEHDR));
++            if (mm_ != MMSYSERR_NOERROR) return false;
++        }
++        return true;
++    }
++
++private:
++    static constexpr int kBufs = 4, kFrames = kAudioRate / 66;  // ~15 ms
++    HWAVEOUT h_ = nullptr;
++    WAVEHDR hdr_[kBufs];
++    std::vector<int16_t> data_[kBufs];
++    int prepared_ = 0;
++    MMRESULT mm_ = MMSYSERR_NOERROR;
++};
++
++}  // namespace mart
 diff --git a/src/mart_gfx.h b/src/mart_gfx.h
-index 4e10031..be3adef 100644
+index 4e10031..d3330e5 100644
 --- a/src/mart_gfx.h
 +++ b/src/mart_gfx.h
 @@ -275,6 +275,12 @@ inline Col sparkColour(float t) {  // t = remaining life 1..0
@@ -280,7 +799,7 @@ index 4e10031..be3adef 100644
      for (const Particle& p : sim.parts) {
          float t = p.life / p.maxLife;
          Col c{(float)p.r, (float)p.g, (float)p.b};
-@@ -304,6 +310,7 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
+@@ -304,32 +310,39 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
              cv.glow(m.pos.x, m.pos.y + 0.1f * dh,
                      std::min(dw * 0.85f, sim.drawW() * 0.85f), {90, 190, 255}, 0.10f);
          const Sprite* activeSprite = &spr;
@@ -288,9 +807,11 @@ index 4e10031..be3adef 100644
          int frame = spr.ms > 0 ? (int)(m.animT * 1000.f / spr.ms) : 0;
          if (mergeSpr && mergeSpr->frames > 0 && m.mergeT >= 0.f &&
              m.mergeT < mergeSpr->frames * mergeSpr->ms / 1000.f) {
-@@ -312,10 +319,11 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
+             activeSprite = mergeSpr;
+             frame = mergeSpr->ms > 0 ? (int)(m.mergeT * 1000.f / mergeSpr->ms) : 0;
          }
-         if (&m == &sim.mart && sim.slideMode && slideSpr && slideSpr->frames > 0) {
+-        if (&m == &sim.mart && sim.slideMode && slideSpr && slideSpr->frames > 0) {
++        if (sim.slideMode && slideSpr && slideSpr->frames > 0) {
              activeSprite = slideSpr;
 +            kx = slideKx; ky = slideKy;
              frame = slideSpr->ms > 0 ? (int)(m.animT * 1000.f / slideSpr->ms) : 0;
@@ -300,18 +821,164 @@ index 4e10031..be3adef 100644
 +        cv.sprite(*activeSprite, frame, m.pos.x, m.pos.y, dw * kx * sx, dh * ky * sy, m.tilt, 1.f, fastCrowd);
      };
      if (sim.slideMode && slideSpr && slideSpr->frames > 0) {
-         size_t trailCount = sim.mart.size >= 2.3f ? 2 : (sim.mart.size >= 1.5f ? 4 : 9);
-@@ -327,7 +335,7 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
-                           (float)(sim.slideTrail.size() - firstTrail + 1);
-             V2 p = sim.slideTrail[i];
-             cv.sprite(*slideSpr, trailFrame,
+-        size_t trailCount = sim.mart.size >= 2.3f ? 2 : (sim.mart.size >= 1.5f ? 4 : 9);
+-        size_t firstTrail = sim.slideTrail.size() > trailCount ? sim.slideTrail.size() - trailCount : 0;
+-        int trailFrame = (int)(sim.mart.animT * 1000.f / std::max(1, slideSpr->ms));
+-        float trailScale = sim.mart.size >= 2.3f ? 0.68f : 1.f;
+-        for (size_t i = firstTrail; i < sim.slideTrail.size(); ++i) {
+-            float alpha = 0.30f * (float)(i - firstTrail + 1) /
+-                          (float)(sim.slideTrail.size() - firstTrail + 1);
+-            V2 p = sim.slideTrail[i];
+-            cv.sprite(*slideSpr, trailFrame,
 -                      p.x, p.y, sim.drawW(sim.mart) * trailScale, sim.drawH(sim.mart) * trailScale,
-+                      p.x, p.y, sim.drawW(sim.mart) * slideKx * trailScale, sim.drawH(sim.mart) * slideKy * trailScale,
-                       sim.mart.tilt, alpha, fastCrowd);
-         }
+-                      sim.mart.tilt, alpha, fastCrowd);
+-        }
++        // Afterimages for every sliding Mart (shorter when it's a crowd, to keep the frame cheap).
++        auto drawTrail = [&](const Mart& m) {
++            size_t trailCount = m.size >= 2.3f ? 2 : (m.size >= 1.5f ? 4 : 9);
++            if (crowded) trailCount = std::min<size_t>(trailCount, 3);
++            size_t n = (size_t)m.trailN;
++            size_t first = n > trailCount ? n - trailCount : 0;
++            int trailFrame = (int)(m.animT * 1000.f / std::max(1, slideSpr->ms));
++            float trailScale = m.size >= 2.3f ? 0.68f : 1.f;
++            for (size_t i = first; i < n; ++i) {
++                float alpha = 0.30f * (float)(i - first + 1) / (float)(n - first + 1);
++                cv.sprite(*slideSpr, trailFrame, m.trail[i].x, m.trail[i].y,
++                          sim.drawW(m) * slideKx * trailScale, sim.drawH(m) * slideKy * trailScale,
++                          m.tilt, alpha, fastCrowd);
++            }
++        };
++        drawTrail(sim.mart);
++        for (const Mart& m : sim.extraMarts) drawTrail(m);
      }
+     drawMart(sim.mart);
+     for (const Mart& m : sim.extraMarts) drawMart(m);
+diff --git a/src/mart_mixer.h b/src/mart_mixer.h
+new file mode 100644
+index 0000000..7d11e23
+--- /dev/null
++++ b/src/mart_mixer.h
+@@ -0,0 +1,118 @@
++// Tiny software mixer for Mart's sounds. Portable (no OS calls) so it can be unit-tested headless;
++// mart_audio.h feeds its output to WASAPI.
++#pragma once
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace mart {
++
++constexpr int kAudioRate = 44100;
++
++struct AudioClip {
++    const int16_t* pcm = nullptr;  // interleaved stereo
++    size_t frames = 0;
++};
++
++// assets/audio.bin, built by tools/make_audio.py.  Clip order: loop, hit, merge, slide loop.
++struct AudioBank {
++    AudioClip clip[4];
++    bool ok = false;
++};
++
++inline AudioBank parseAudioBank(const uint8_t* d, size_t n) {
++    AudioBank b;
++    if (!d || n < 32 || std::memcmp(d, "MAUD", 4) != 0) return b;
++    uint32_t hdr[3], frames[4];
++    std::memcpy(hdr, d + 4, sizeof(hdr));
++    std::memcpy(frames, d + 16, sizeof(frames));
++    if (hdr[0] != 1 || hdr[1] != (uint32_t)kAudioRate || hdr[2] != 4) return b;
++    size_t off = 32;
++    for (int i = 0; i < 4; ++i) {
++        size_t bytes = (size_t)frames[i] * 4;
++        if (off + bytes > n) return AudioBank{};
++        b.clip[i].pcm = reinterpret_cast<const int16_t*>(d + off);
++        b.clip[i].frames = frames[i];
++        off += bytes;
++    }
++    b.ok = true;
++    return b;
++}
++
++class Mixer {
++public:
++    enum Sound { Loop = 0, Hit = 1, Merge = 2, SlideLoop = 3 };
++
++    void setBank(const AudioBank& b) { bank_ = b; }
++    void setLoopGain(float g) { loopTarget_ = g < 0.f ? 0.f : (g > 1.f ? 1.f : g); }
++    void setSlide(bool on) {
++        if (on && !slideOn_ && slideGain_ < 0.001f) slidePos_ = 0;  // fresh start after a full fade-out
++        slideOn_ = on;
++    }
++    // Fire-and-forget sound (Hit or Merge). Re-triggering overlaps instead of cutting the tail off.
++    void trigger(Sound s) {
++        const AudioClip& c = bank_.clip[s];
++        if (!c.pcm || !c.frames) return;
++        int slot = -1;
++        for (int i = 0; i < kVoices; ++i) if (!voice_[i].c) { slot = i; break; }
++        if (slot < 0) {  // all busy: steal the one that is furthest along
++            size_t best = 0; slot = 0;
++            for (int i = 0; i < kVoices; ++i) if (voice_[i].pos >= best) { best = voice_[i].pos; slot = i; }
++        }
++        voice_[slot].c = &c;
++        voice_[slot].pos = 0;
++    }
++    void reset() {
++        loopPos_ = slidePos_ = 0;
++        loopGain_ = slideGain_ = 0.f;
++        slideOn_ = false;
++        for (Voice& v : voice_) v = Voice{};
++    }
++
++    // Writes `frames` interleaved stereo int16 frames.
++    void mix(int16_t* out, size_t frames) {
++        // ~20 ms one-pole smoothing: no zipper noise when the loop volume follows the cursor, no clicks on fades
++        const float k = 1.f - std::exp(-1.f / (0.020f * (float)kAudioRate));
++        const AudioClip& loop = bank_.clip[Loop];
++        const AudioClip& slide = bank_.clip[SlideLoop];
++        const float slideTarget = slideOn_ ? kSlideGain : 0.f;
++        for (size_t f = 0; f < frames; ++f) {
++            loopGain_ += (loopTarget_ - loopGain_) * k;
++            slideGain_ += (slideTarget - slideGain_) * k;
++            float l = 0.f, r = 0.f;
++            if (loop.pcm && loop.frames && loopGain_ > 1e-4f) {
++                l += loop.pcm[loopPos_ * 2] * loopGain_;
++                r += loop.pcm[loopPos_ * 2 + 1] * loopGain_;
++            }
++            if (loop.frames && ++loopPos_ >= loop.frames) loopPos_ = 0;
++            if (slide.pcm && slide.frames && slideGain_ > 1e-4f) {
++                l += slide.pcm[slidePos_ * 2] * slideGain_;
++                r += slide.pcm[slidePos_ * 2 + 1] * slideGain_;
++                if (++slidePos_ >= slide.frames) slidePos_ = 0;
++            }
++            for (Voice& v : voice_) {
++                if (!v.c) continue;
++                l += v.c->pcm[v.pos * 2];
++                r += v.c->pcm[v.pos * 2 + 1];
++                if (++v.pos >= v.c->frames) v = Voice{};
++            }
++            out[f * 2] = clip16(l);
++            out[f * 2 + 1] = clip16(r);
++        }
++    }
++
++private:
++    static constexpr int kVoices = 8;
++    static constexpr float kSlideGain = 0.8f;
++    struct Voice { const AudioClip* c = nullptr; size_t pos = 0; };
++    static int16_t clip16(float v) { return v > 32767.f ? 32767 : (v < -32768.f ? -32768 : (int16_t)v); }
++
++    AudioBank bank_;
++    float loopTarget_ = 0.2f, loopGain_ = 0.f, slideGain_ = 0.f;
++    bool slideOn_ = false;
++    size_t loopPos_ = 0, slidePos_ = 0;
++    Voice voice_[kVoices];
++};
++
++}  // namespace mart
 diff --git a/src/mart_sim.h b/src/mart_sim.h
-index 7280493..d1b050c 100644
+index 7280493..8a6bbe5 100644
 --- a/src/mart_sim.h
 +++ b/src/mart_sim.h
 @@ -66,6 +66,22 @@ struct Config {
@@ -337,78 +1004,181 @@ index 7280493..d1b050c 100644
      float S(float v) const { return v * scale; }
  };
  
-@@ -180,6 +196,13 @@ public:
-     std::vector<V2> slideTrail;
+@@ -125,6 +141,18 @@ struct Particle {
+     uint8_t r = 255, g = 255, b = 255;
+ };
+ 
++enum class SlidePhase : uint8_t { Orbit, Lock, Charge };
++
++// Slide-mode brain state. Every Mart has its own, so several Marts each circle, lock on and charge.
++struct SlideAI {
++    SlidePhase phase = SlidePhase::Orbit;
++    bool ready = false;             // false until slide mode starts a fresh orbit
++    float phaseT = 0;               // time in the current phase
++    float dir = 1.f;                // +1 / -1: which way he circles
++    float radiusK = 1.f;            // per-Mart orbit radius variation so a crowd doesn't share one ring
++    float sweep = 0, sweepNeed = 0, lastTheta = 0;  // radians swept around the cursor
++};
++
+ struct Mart {
+     V2 pos;                 // sprite centre (screen px)
+     V2 knock;               // recoil velocity, decays quickly
+@@ -136,6 +164,10 @@ struct Mart {
+     float animT = 0;
+     float size = 1.f;
+     float mergeT = -1.f;
++    bool canHit = false;    // set every frame by Sim::update: may this Mart hit the cursor right now?
++    SlideAI slide;
++    V2 trail[9];            // recent positions, drawn as slide-mode afterimages
++    int trailN = 0;
+ };
+ 
+ struct Bullet {
+@@ -177,7 +209,6 @@ public:
+     float time = 0;
+     V2 prevCursor;
+     bool slideMode = false;
+-    std::vector<V2> slideTrail;
      float slideTrailT = 0;
  
-+    enum class SlidePhase : uint8_t { Orbit, Lock, Charge };
-+    SlidePhase slidePhase = SlidePhase::Orbit;
-+    bool slideAiReady = false;      // false until slide mode starts a fresh orbit
-+    float slidePhaseT = 0;          // time in the current phase
-+    float slideDir = 1.f;           // +1 / -1: which way he circles
-+    float slideSweep = 0, slideSweepNeed = 0, slideLastTheta = 0;  // radians swept around the cursor
-+
      static constexpr size_t kMaxParts = 3500;
+@@ -216,10 +247,16 @@ public:
+         if (bullet.active) { stepBullet(dt, in, out); stepped = true; }
  
-     void init(float scale, Rect startMonitor, int cx, int cy, float spriteAspect) {
-@@ -269,24 +292,111 @@ public:
+         V2 cursor = bullet.active ? bullet.pos : V2((float)in.cx, (float)in.cy);
+-        bool canHit = in.hitsEnabled && mart.cooldown <= 0 && !in.buttonDown;
++        const bool hitsOk = in.hitsEnabled && !in.buttonDown;
+ 
+-        stepMart(dt, cursor, canHit);
++        mart.canHit = hitsOk && mart.cooldown <= 0;
++        stepMart(mart, dt, cursor, mart.canHit);
+         for (Mart& m : extraMarts) {
++            m.canHit = slideMode && hitsOk && m.cooldown <= 0;  // extra Marts only hit while sliding
++            if (slideMode) {
++                stepMart(m, dt, cursor, m.canHit);  // same slide brain as the main Mart
++                continue;
++            }
+             V2 to = cursor - bodyCenter(m);
+             float want = std::atan2(to.y, to.x), diff = wrapPi(want - m.ang);
+             m.ang += clampf(diff, -cfg.martTurnRate * dt, cfg.martTurnRate * dt);
+@@ -227,17 +264,25 @@ public:
+             m.knock *= std::exp(-3.2f * dt);
+             m.pos += (V2(std::cos(m.ang), std::sin(m.ang)) * m.speed + m.knock) * dt;
+             m.animT += dt;
++            m.cooldown = std::max(0.f, m.cooldown - dt);
+             if (m.mergeT >= 0.f) m.mergeT += dt;
+         }
+-        size_t martCountBeforeMerge = extraMarts.size();
+-        mergeTouchingMarts();
+-        out.merged = extraMarts.size() < martCountBeforeMerge;
++        // Marts only merge when they are NOT sliding: a sliding Mart is a nextbot, not a blob.
++        if (!slideMode) {
++            size_t martCountBeforeMerge = extraMarts.size();
++            mergeTouchingMarts();
++            out.merged = extraMarts.size() < martCountBeforeMerge;
++        }
+ 
+-        if (canHit && ellipseHit(prevCursor, cursor)) {
+-            launch(cursor, in);
++        auto tryHit = [&](Mart& m) {
++            if (!m.canHit || !ellipseHit(m, prevCursor, cursor)) return false;
++            launch(m, cursor, in);
+             out.cursorHit = true;
+-            if (!stepped) stepBullet(dt, in, out);
+-        }
++            if (!stepped) { stepBullet(dt, in, out); stepped = true; }
++            return true;
++        };
++        if (!tryHit(mart) && slideMode)
++            for (Mart& m : extraMarts) if (tryHit(m)) break;
+         prevCursor = cursor;
+ 
+         updateParticles(dt);
+@@ -245,10 +290,18 @@ public:
+             slideTrailT += dt;
+             if (slideTrailT >= 0.045f) {
+                 slideTrailT = 0;
+-                slideTrail.push_back(mart.pos);
+-                if (slideTrail.size() > 9) slideTrail.erase(slideTrail.begin());
++                auto push = [](Mart& m) {
++                    if (m.trailN == 9) { for (int i = 1; i < 9; ++i) m.trail[i - 1] = m.trail[i]; m.trailN = 8; }
++                    m.trail[m.trailN++] = m.pos;
++                };
++                push(mart);
++                for (Mart& m : extraMarts) push(m);
+             }
+-        } else { slideTrail.clear(); slideTrailT = 0; }
++        } else {
++            slideTrailT = 0;
++            mart.trailN = 0;
++            for (Mart& m : extraMarts) m.trailN = 0;
++        }
+     }
+ 
+     void mergeTouchingMarts() {
+@@ -269,24 +322,112 @@ public:
      }
  
      // ---- Mart ------------------------------------------------------------
-+    void beginOrbit(V2 bc, V2 target) {
-+        slidePhase = SlidePhase::Orbit;
-+        slidePhaseT = 0;
-+        slideSweep = 0;
-+        slideDir = rng.f() < 0.5f ? -1.f : 1.f;
-+        slideSweepNeed = rng.range(cfg.slideSweepMin, cfg.slideSweepMax) * kPi;
+-    void stepMart(float dt, V2 target, bool canHit) {
+-        Mart& m = mart;
+-        V2 to = target - bodyCenter();
++    void beginOrbit(Mart& m, V2 bc, V2 target) {
++        SlideAI& a = m.slide;
++        a.phase = SlidePhase::Orbit;
++        a.phaseT = 0;
++        a.sweep = 0;
++        a.dir = rng.f() < 0.5f ? -1.f : 1.f;
++        a.radiusK = rng.range(0.85f, 1.2f);
++        a.sweepNeed = rng.range(cfg.slideSweepMin, cfg.slideSweepMax) * kPi;
 +        V2 r = bc - target;
-+        slideLastTheta = std::atan2(r.y, r.x);
++        a.lastTheta = std::atan2(r.y, r.x);
 +    }
 +
-+    // Slide-mode brain. Fills in how Mart wants to steer this frame.
++    // Slide-mode brain. Fills in how this Mart wants to steer this frame.
 +    //   Orbit : circle the cursor at ~slideOrbitRadius until he has swept enough of a circle
 +    //   Lock  : brake, face the cursor and wind up (a short, readable telegraph)
 +    //   Charge: home in on the cursor at full speed until he hits (or misses and re-circles)
-+    void slideAI(float dt, V2 target, bool canHit, float& want, float& turn, float& wantSpeed,
++    void slideAI(Mart& m, float dt, V2 target, bool canHit, float& want, float& turn, float& wantSpeed,
 +                 float& accUp, float& accDown) {
-+        Mart& m = mart;
-+        V2 bc = bodyCenter();
-+        if (!slideAiReady) { beginOrbit(bc, target); slideAiReady = true; }
-+        slidePhaseT += dt;
++        SlideAI& ai = m.slide;
++        V2 bc = bodyCenter(m);
++        if (!ai.ready) { beginOrbit(m, bc, target); ai.ready = true; }
++        ai.phaseT += dt;
 +        // No lock-on while the cursor is flying around as a bullet: he can't catch it anyway,
 +        // so he keeps circling/tailing it until the user has wiggled it back under control.
 +        canHit = canHit && !bullet.active;
 +
 +        V2 r = bc - target;
 +        float d = r.len();
-+        float R = S(cfg.slideOrbitRadius);
++        float R = S(cfg.slideOrbitRadius) * ai.radiusK;
 +        V2 radial = d > 1e-3f ? r * (1.f / d) : V2(std::cos(m.ang), std::sin(m.ang));  // away from cursor
 +        V2 toCursor = radial * -1.f;
 +
 +        accUp = S(cfg.slideAccel);
 +        accDown = S(cfg.slideBrake);
 +
-+        switch (slidePhase) {
++        switch (ai.phase) {
 +        case SlidePhase::Orbit: {
 +            // count how much of a circle he has actually gone around (only while close enough to count)
 +            float theta = std::atan2(r.y, r.x);
-+            if (d < R * 1.6f) slideSweep += std::fabs(wrapPi(theta - slideLastTheta));
-+            slideLastTheta = theta;
++            if (d < R * 1.6f) ai.sweep += std::fabs(wrapPi(theta - ai.lastTheta));
++            ai.lastTheta = theta;
 +
 +            V2 desired;
 +            if (d > R * 1.8f) {
 +                desired = toCursor;  // too far away to circle: close the gap first
 +            } else {
-+                V2 tang(-radial.y * slideDir, radial.x * slideDir);
++                V2 tang(-radial.y * ai.dir, radial.x * ai.dir);
 +                float err = clampf((R - d) / R, -1.f, 1.f);  // >0 means he is too close
 +                desired = (tang + radial * (err * 1.6f)).norm();
 +            }
 +            want = std::atan2(desired.y, desired.x);
 +            turn = cfg.slideOrbitTurn;
 +            wantSpeed = S(cfg.slideOrbitSpeed);
-+            if (canHit && slidePhaseT >= cfg.slideOrbitMinT && slideSweep >= slideSweepNeed) {
-+                slidePhase = SlidePhase::Lock;
-+                slidePhaseT = 0;
++            if (canHit && ai.phaseT >= cfg.slideOrbitMinT && ai.sweep >= ai.sweepNeed) {
++                ai.phase = SlidePhase::Lock;
++                ai.phaseT = 0;
 +                m.sqv -= 5.f;  // little crouch: the wind-up
 +            }
 +            break;
@@ -417,10 +1187,10 @@ index 7280493..d1b050c 100644
 +            want = d > 1e-3f ? std::atan2(toCursor.y, toCursor.x) : m.ang;
 +            turn = cfg.slideChargeTurn;
 +            wantSpeed = S(30.f);
-+            if (!canHit) beginOrbit(bc, target);
-+            else if (slidePhaseT >= cfg.slideLockTime) {
-+                slidePhase = SlidePhase::Charge;
-+                slidePhaseT = 0;
++            if (!canHit) beginOrbit(m, bc, target);
++            else if (ai.phaseT >= cfg.slideLockTime) {
++                ai.phase = SlidePhase::Charge;
++                ai.phaseT = 0;
 +                m.sqv += 7.f;  // lunge
 +            }
 +            break;
@@ -430,14 +1200,13 @@ index 7280493..d1b050c 100644
 +            wantSpeed = S(cfg.slideChargeSpeed);
 +            accUp = S(cfg.slideChargeAccel);
 +            // hit (cooldown starts), button held, or he missed: back to circling
-+            if (!canHit || slidePhaseT >= cfg.slideChargeMaxT) beginOrbit(bc, target);
++            if (!canHit || ai.phaseT >= cfg.slideChargeMaxT) beginOrbit(m, bc, target);
 +            break;
 +        }
 +    }
 +
-     void stepMart(float dt, V2 target, bool canHit) {
-         Mart& m = mart;
-         V2 to = target - bodyCenter();
++    void stepMart(Mart& m, float dt, V2 target, bool canHit) {
++        V2 to = target - bodyCenter(m);
          float dist = to.len();
          float want = dist > 1e-3f ? std::atan2(to.y, to.x) : m.ang;
          float diff = wrapPi(want - m.ang);
@@ -454,10 +1223,10 @@ index 7280493..d1b050c 100644
 -        // When he can't hit (cooldown / you're holding a button) he just hovers near you.
 -        if (!canHit && !slideMode) wantSpeed *= clampf((dist - S(40.f)) / S(160.f), 0.12f, 1.f);
 +        if (slideMode) {
-+            slideAI(dt, target, canHit, want, turn, wantSpeed, accUp, accDown);
++            slideAI(m, dt, target, canHit, want, turn, wantSpeed, accUp, accDown);
 +            diff = wrapPi(want - m.ang);
 +        } else {
-+            slideAiReady = false;  // next slide session starts with a fresh orbit
++            m.slide.ready = false;  // next slide session starts with a fresh orbit
 +            // Slow down when he has to turn sharply close to the target, otherwise a
 +            // turn-rate-limited chaser can orbit its target forever.
 +            if (dist < S(240.f)) wantSpeed *= 0.3f + 0.7f * std::max(0.f, std::cos(diff));
@@ -473,11 +1242,171 @@ index 7280493..d1b050c 100644
  
          V2 v(std::cos(m.ang) * m.speed, std::sin(m.ang) * m.speed);
          m.knock *= std::exp(-3.2f * dt);
+@@ -306,9 +447,10 @@ public:
+     }
+ 
+     // Is the cursor segment a->b inside Mart's body ellipse?
+-    bool ellipseHit(V2 a, V2 b) const {
+-        V2 c = bodyCenter();
+-        float rx = 0.37f * drawW(mart), ry = 0.30f * drawH(mart);
++    bool ellipseHit(V2 a, V2 b) const { return ellipseHit(mart, a, b); }
++    bool ellipseHit(const Mart& m, V2 a, V2 b) const {
++        V2 c = bodyCenter(m);
++        float rx = 0.37f * drawW(m), ry = 0.30f * drawH(m);
+         float len = (b - a).len();
+         int steps = std::max(1, (int)std::ceil(len / S(6.f)));
+         for (int i = 0; i <= steps; ++i) {
+@@ -320,9 +462,9 @@ public:
+     }
+ 
+     // ---- cursor bullet ---------------------------------------------------
+-    void launch(V2 cursor, const Input& in) {
+-        V2 n = (cursor - bodyCenter()).norm();
+-        if (n.len() < 0.5f) n = V2(std::cos(mart.ang), std::sin(mart.ang));
++    void launch(Mart& m, V2 cursor, const Input& in) {
++        V2 n = (cursor - bodyCenter(m)).norm();
++        if (n.len() < 0.5f) n = V2(std::cos(m.ang), std::sin(m.ang));
+         float j = rng.range(-cfg.launchJitter, cfg.launchJitter);
+         float c = std::cos(j), s = std::sin(j);
+         n = V2(n.x * c - n.y * s, n.x * s + n.y * c);
+@@ -338,9 +480,9 @@ public:
+         bullet.pos = cursor;
+         bullet.vel = n * S(cfg.launchSpeed);
+ 
+-        mart.knock += n * (-S(cfg.martRecoil));
+-        mart.sqv += 6.f;
+-        mart.cooldown = cfg.hitCooldown;
++        m.knock += n * (-S(cfg.martRecoil));
++        m.sqv += 6.f;
++        m.cooldown = cfg.hitCooldown;
+         ++stats.hits;
+         spawnGoo(cursor, n);
+     }
+diff --git a/tests/mixer_test.cpp b/tests/mixer_test.cpp
+new file mode 100644
+index 0000000..04d9a44
+--- /dev/null
++++ b/tests/mixer_test.cpp
+@@ -0,0 +1,114 @@
++// Headless tests for the audio mixer.  g++ -std=c++17 tests/mixer_test.cpp -o mixer_test && ./mixer_test
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <iterator>
++#include <vector>
++#include "../src/mart_mixer.h"
++using namespace mart;
++
++static int g_fail = 0;
++#define CHECK(c, ...) do { if (!(c)) { ++g_fail; std::printf("  FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
++
++static std::vector<int16_t> constClip(size_t frames, int16_t v) {
++    std::vector<int16_t> d(frames * 2, v);
++    return d;
++}
++static int peak(const std::vector<int16_t>& v, size_t a, size_t b) {
++    int p = 0;
++    for (size_t i = a * 2; i < b * 2 && i < v.size(); ++i) p = std::max(p, std::abs((int)v[i]));
++    return p;
++}
++
++int main() {
++    auto loopD = constClip(1000, 10000), hitD = constClip(300, 8000), mergeD = constClip(200, 20000), slideD = constClip(800, 12000);
++    AudioBank b; b.ok = true;
++    b.clip[0] = {loopD.data(), 1000}; b.clip[1] = {hitD.data(), 300};
++    b.clip[2] = {mergeD.data(), 200}; b.clip[3] = {slideD.data(), 800};
++
++    std::printf("[1] loop follows its gain and wraps\n");
++    {
++        Mixer m; m.setBank(b); m.setLoopGain(0.5f);
++        std::vector<int16_t> o(44100 * 2);
++        m.mix(o.data(), 44100);
++        CHECK(peak(o, 0, 100) < 3000, "loop should fade in (start peak %d)", peak(o, 0, 100));
++        int tail = peak(o, 40000, 44100);
++        CHECK(tail > 4900 && tail < 5100, "loop gain 0.5 of 10000 should settle near 5000, got %d", tail);
++        m.setLoopGain(0.f); m.mix(o.data(), 44100);
++        CHECK(peak(o, 40000, 44100) <= 1, "loop should fade to silence, got %d", peak(o, 40000, 44100));
++    }
++    std::printf("[2] one-shots play once, then stop; overlapping triggers add up\n");
++    {
++        Mixer m; m.setBank(b); m.setLoopGain(0.f);
++        std::vector<int16_t> o(2000 * 2);
++        m.trigger(Mixer::Hit); m.mix(o.data(), 2000);
++        CHECK(o[0] == 8000 && o[298 * 2] == 8000, "hit should play from the first sample");
++        CHECK(peak(o, 300, 2000) == 0, "hit must stop after its length");
++        m.trigger(Mixer::Hit); m.trigger(Mixer::Merge); m.mix(o.data(), 100);
++        CHECK(o[0] == 28000, "hit + merge should sum to 28000, got %d", o[0]);
++        m.trigger(Mixer::Hit); m.trigger(Mixer::Hit); m.trigger(Mixer::Merge); m.mix(o.data(), 10);
++        CHECK(o[0] == 32767, "sum above full scale must clip to 32767, got %d (no wraparound)", o[0]);
++    }
++    std::printf("[3] re-triggering a busy Hit never drops it (voice stealing)\n");
++    {
++        Mixer m; m.setBank(b); m.setLoopGain(0.f);
++        for (int i = 0; i < 40; ++i) m.trigger(Mixer::Hit);   // way more than the voice pool
++        std::vector<int16_t> o(10 * 2);
++        m.mix(o.data(), 10);
++        CHECK(o[0] > 0, "still audible after a trigger flood");
++    }
++    std::printf("[4] slide loop fades in/out and restarts from the top\n");
++    {
++        Mixer m; m.setBank(b); m.setLoopGain(0.f);
++        std::vector<int16_t> o(8000 * 2);
++        m.mix(o.data(), 8000);
++        CHECK(peak(o, 0, 8000) == 0, "slide silent while off");
++        m.setSlide(true); m.mix(o.data(), 8000);
++        int p = peak(o, 6000, 8000);
++        CHECK(p > 9400 && p < 9700, "slide settles at 0.8 * 12000 = 9600, got %d", p);
++        m.setSlide(false);
++        std::vector<int16_t> o2(16000 * 2);
++        m.mix(o2.data(), 16000);
++        CHECK(peak(o2, 0, 200) > 5000, "fade-out should start from the current level, not cut");
++        CHECK(peak(o2, 14000, 16000) == 0, "slide fades out to silence, got %d", peak(o2, 14000, 16000));
++        m.setSlide(true); m.mix(o2.data(), 16000);
++        CHECK(peak(o2, 14000, 16000) > 9000, "slide comes back after a fade-out");
++    }
++    std::printf("[5] reset() silences everything\n");
++    {
++        Mixer m; m.setBank(b); m.setLoopGain(1.f); m.setSlide(true); m.trigger(Mixer::Hit);
++        std::vector<int16_t> o(100 * 2);
++        m.mix(o.data(), 100); m.reset(); m.setLoopGain(0.f);
++        m.mix(o.data(), 100);
++        CHECK(peak(o, 0, 100) == 0, "reset should leave silence");
++    }
++    std::printf("[6] a missing bank is safe\n");
++    {
++        Mixer m; m.setLoopGain(1.f); m.trigger(Mixer::Hit); m.setSlide(true);
++        std::vector<int16_t> o(64 * 2, 123);
++        m.mix(o.data(), 64);
++        CHECK(peak(o, 0, 64) == 0, "no clips -> silence, no crash");
++    }
++    std::printf("[7] real assets/audio.bin parses and is plausible\n");
++    {
++        std::ifstream f("assets/audio.bin", std::ios::binary);
++        if (!f) f.open("../assets/audio.bin", std::ios::binary);
++        std::vector<uint8_t> d((std::istreambuf_iterator<char>(f)), {});
++        AudioBank rb = parseAudioBank(d.data(), d.size());
++        CHECK(rb.ok, "audio.bin should parse (%zu bytes)", d.size());
++        if (rb.ok) {
++            std::printf("  clips: loop %.2fs, hit %.2fs, merge %.2fs, slide %.2fs\n", rb.clip[0].frames / 44100.0,
++                        rb.clip[1].frames / 44100.0, rb.clip[2].frames / 44100.0, rb.clip[3].frames / 44100.0);
++            CHECK(rb.clip[0].frames > 44100 && rb.clip[1].frames > 4000, "clips look too short");
++            Mixer m; m.setBank(rb); m.setLoopGain(0.5f); m.trigger(Mixer::Hit);
++            std::vector<int16_t> o(44100 * 2);
++            m.mix(o.data(), 44100);
++            CHECK(peak(o, 0, 44100) > 1000, "real mix should be audible");
++        }
++        std::vector<uint8_t> bad(d.begin(), d.begin() + 40);
++        CHECK(!parseAudioBank(bad.data(), bad.size()).ok, "truncated bank must be rejected");
++        CHECK(!parseAudioBank(nullptr, 0).ok, "null bank must be rejected");
++    }
++    std::printf(g_fail ? "\n%d CHECK(S) FAILED\n" : "\nALL CHECKS PASSED\n", g_fail);
++    return g_fail ? 1 : 0;
++}
 diff --git a/tests/sim_test.cpp b/tests/sim_test.cpp
-index 89f1860..cb2d2a3 100644
+index 89f1860..171ae38 100644
 --- a/tests/sim_test.cpp
 +++ b/tests/sim_test.cpp
-@@ -216,6 +216,74 @@ static std::vector<uint8_t> readFile(const char* p) {
+@@ -216,6 +216,141 @@ static std::vector<uint8_t> readFile(const char* p) {
      return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
  }
  
@@ -504,17 +1433,17 @@ index 89f1860..cb2d2a3 100644
 +            float d = r.len(), th = std::atan2(r.y, r.x);
 +            if (!std::isfinite(m.pos.x) || !std::isfinite(m.pos.y) || !std::isfinite(m.speed)) finite = false;
 +            maxSpeed = std::max(maxSpeed, m.speed);
-+            auto ph = e.sim.slidePhase;
-+            if (ph == Sim::SlidePhase::Orbit) {
++            auto ph = e.sim.mart.slide.phase;
++            if (ph == SlidePhase::Orbit) {
 +                if (d < R * 1.6f) {
 +                    if (haveTheta) sweep += std::fabs(wrapPi(th - lastTheta));
 +                    if (sweep > kPi) { sawOrbit = true; minD = std::min(minD, d); maxD = std::max(maxD, d); }
 +                }
-+            } else if (ph == Sim::SlidePhase::Lock) {
++            } else if (ph == SlidePhase::Lock) {
 +                if (!sawLock) sweepAtLock = sweep;
 +                sawLock = true;
 +                minLockSpeed = std::min(minLockSpeed, m.speed);
-+            } else if (ph == Sim::SlidePhase::Charge) {
++            } else if (ph == SlidePhase::Charge) {
 +                sawCharge = true;
 +                peakChargeSpeed = std::max(peakChargeSpeed, m.speed);
 +            }
@@ -526,7 +1455,7 @@ index 89f1860..cb2d2a3 100644
 +        CHECK(finite, "seed %d: position went non-finite", seed);
 +        CHECK(sawOrbit && sawLock && sawCharge, "seed %d: missing phase (orbit %d, lock %d, charge %d)", seed, sawOrbit, sawLock, sawCharge);
 +        CHECK(sweepAtLock >= c.slideSweepMin * kPi * 0.8f, "seed %d: locked on after only %.1f half-turns", seed, sweepAtLock / kPi);
-+        CHECK(minD > R * 0.45f && maxD < R * 1.9f, "seed %d: orbit radius drifted (%.0f-%.0f vs %.0f)", seed, minD, maxD, R);
++        CHECK(minD > R * 0.7f && maxD < R * 1.5f, "seed %d: orbit radius drifted (%.0f-%.0f vs %.0f)", seed, minD, maxD, R);
 +        CHECK(minLockSpeed < c.slideOrbitSpeed * 0.35f, "seed %d: no wind-up braking (min speed %.0f)", seed, minLockSpeed);
 +        CHECK(peakChargeSpeed > c.slideOrbitSpeed * 1.15f, "seed %d: charge not faster than circling (%.0f)", seed, peakChargeSpeed);
 +        CHECK(maxSpeed <= c.slideChargeSpeed * 1.02f, "seed %d: exceeded top speed (%.0f)", seed, maxSpeed);
@@ -539,25 +1468,135 @@ index 89f1860..cb2d2a3 100644
 +    Env e; e.reset(960, 540);
 +    e.sim.slideMode = true;
 +    e.putMartOnCursor();
-+    e.sim.slidePhase = Sim::SlidePhase::Charge; e.sim.slideAiReady = true;
++    e.sim.mart.slide.phase = SlidePhase::Charge; e.sim.mart.slide.ready = true;
 +    e.step(DT);
 +    CHECK(e.sim.stats.hits == 1, "expected the parked Mart to hit immediately");
 +    for (int i = 0; i < 10; ++i) e.step(DT);
-+    CHECK(e.sim.slidePhase == Sim::SlidePhase::Orbit, "should be circling after a hit (phase %d)", (int)e.sim.slidePhase);
++    CHECK(e.sim.mart.slide.phase == SlidePhase::Orbit, "should be circling after a hit (phase %d)", (int)e.sim.mart.slide.phase);
 +    e.sim.slideMode = false;
 +    e.step(DT);
-+    CHECK(!e.sim.slideAiReady, "leaving slide mode should reset the AI");
++    CHECK(!e.sim.mart.slide.ready, "leaving slide mode should reset the AI");
++}
++
++static void testSlideDoesNotMerge() {
++    std::printf("[6c] Slide mode: Marts never merge; normal mode still merges them\n");
++    for (int slide = 0; slide < 2; ++slide) {
++        Env e; e.reset(960, 540);
++        e.sim.slideMode = slide == 1;
++        e.sim.mart.pos = V2(300.f, 300.f);
++        e.sim.addMart(V2(310.f, 300.f));   // overlapping on purpose
++        e.sim.addMart(V2(290.f, 305.f));
++        bool merged = false;
++        for (int i = 0; i < 120 * 3; ++i) {
++            e.step(DT);
++            if (e.sim.extraMarts.size() < 2) merged = true;
++        }
++        std::printf("  slide=%d: extras left %zu, merged=%d\n", slide, e.sim.extraMarts.size(), (int)merged);
++        if (slide) CHECK(!merged && e.sim.extraMarts.size() == 2, "Marts merged while sliding");
++        else CHECK(merged, "normal mode should still merge touching Marts");
++    }
++}
++
++static void testSlideAllMartsAreNextbots() {
++    std::printf("[6d] Slide mode: every Mart runs the slide brain, and any of them can land the hit\n");
++    Env e; e.reset(960, 540);
++    e.sim.slideMode = true;
++    e.sim.mart.pos = V2(150.f, 150.f);
++    e.sim.addMart(V2(1700.f, 150.f));
++    e.sim.addMart(V2(150.f, 950.f));
++    e.sim.addMart(V2(1700.f, 950.f));
++    std::vector<bool> locked(4, false);
++    float maxSpeed = 0; bool finite = true;
++    for (int i = 0; i < 120 * 12 && e.sim.stats.hits == 0; ++i) {
++        e.step(DT);
++        auto look = [&](const Mart& m, int k) {
++            if (!m.slide.ready) return;
++            if (m.slide.phase != SlidePhase::Orbit) locked[k] = true;
++            maxSpeed = std::max(maxSpeed, m.speed);
++            if (!std::isfinite(m.pos.x) || !std::isfinite(m.pos.y)) finite = false;
++        };
++        look(e.sim.mart, 0);
++        for (size_t k = 0; k < e.sim.extraMarts.size(); ++k) look(e.sim.extraMarts[k], (int)k + 1);
++    }
++    CHECK(finite, "a Mart went non-finite");
++    CHECK(e.sim.extraMarts.size() == 3, "expected 3 extra Marts, got %zu", e.sim.extraMarts.size());
++    for (const Mart& m : e.sim.extraMarts) CHECK(m.slide.ready, "an extra Mart never started the slide AI");
++    int started = 0; for (bool b : locked) started += b;
++    std::printf("  %d of 4 Marts reached lock/charge before the first hit (hits=%d, top speed %.0f)\n",
++                started, e.sim.stats.hits, maxSpeed);
++    CHECK(e.sim.stats.hits == 1, "nobody hit the cursor");
++
++    // An EXTRA Mart parked on the cursor in charge phase must be able to land the hit by itself.
++    Env f; f.reset(960, 540);
++    f.sim.slideMode = true;
++    f.sim.mart.pos = V2(100.f, 100.f);           // main Mart far away
++    f.sim.addMart(V2(960.f, 540.f - 0.17f * f.sim.drawH()));
++    f.sim.extraMarts[0].slide.phase = SlidePhase::Charge; f.sim.extraMarts[0].slide.ready = true;
++    f.step(DT);
++    CHECK(f.sim.stats.hits == 1, "an extra Mart sitting on the cursor should hit it");
++    CHECK(f.sim.extraMarts[0].cooldown > 0.f, "the extra Mart that hit should be on cooldown");
++    CHECK(f.sim.mart.cooldown == 0.f, "the main Mart must not be put on cooldown by someone else's hit");
++
++    // Extra Marts must not hit in normal mode (unchanged behaviour)
++    Env g; g.reset(960, 540);
++    g.sim.mart.pos = V2(100.f, 100.f);
++    g.sim.addMart(V2(960.f, 540.f - 0.17f * g.sim.drawH()));
++    g.step(DT);
++    CHECK(g.sim.stats.hits == 0, "extra Marts should not hit outside slide mode");
 +}
 +
  static void dumpFrames(const char* blobPath, const char* outPrefix) {
      static std::vector<uint8_t> blob = readFile(blobPath);
      Sprite spr;
-@@ -278,6 +346,8 @@ int main(int argc, char** argv) {
+@@ -278,6 +413,10 @@ int main(int argc, char** argv) {
      testCorner();
      testGuards();
      testChaseDoesNotOrbit();
 +    testSlideNextbot();
 +    testSlideRecirclesAfterHit();
++    testSlideDoesNotMerge();
++    testSlideAllMartsAreNextbots();
      if (argc >= 3) { std::printf("[7] frame dump\n"); dumpFrames(argv[1], argv[2]); }
      std::printf(g_fail ? "\n%d CHECK(S) FAILED\n" : "\nALL CHECKS PASSED\n", g_fail);
      return g_fail ? 1 : 0;
+diff --git a/tools/make_audio.py b/tools/make_audio.py
+new file mode 100644
+index 0000000..3ed5399
+--- /dev/null
++++ b/tools/make_audio.py
+@@ -0,0 +1,35 @@
++#!/usr/bin/env python3
++"""Decode the game's MP3s into one embeddable PCM blob: assets/audio.bin
++
++Mart.exe mixes these itself (WASAPI), which is what lets the tray menu send sound to any
++output device. Needs:  pip install miniaudio
++
++Layout (little endian):
++    "MAUD"  u32 version(=1)  u32 sampleRate(=44100)  u32 clipCount(=4)
++    u32 frames[clipCount]           stereo frames per clip
++    int16 pcm[...]                  clips back to back, interleaved L/R
++Clip order: 0 MartLoop (idle loop), 1 MartKill (cursor hit), 2 Mart_Merge, 3 Mart_Slide_Loop
++"""
++import struct, sys, os
++import miniaudio
++
++RATE = 44100
++CLIPS = ["MartLoop.mp3", "MartKill.mp3", "Mart_Merge.mp3", "Mart_Slide_Loop.mp3"]
++here = os.path.dirname(os.path.abspath(__file__))
++assets = os.path.join(here, "..", "assets")
++
++pcm = []
++for name in CLIPS:
++    d = miniaudio.decode_file(os.path.join(assets, name), output_format=miniaudio.SampleFormat.SIGNED16,
++                              nchannels=2, sample_rate=RATE)
++    pcm.append(bytes(d.samples))  # array('h') -> raw bytes
++    print(f"{name}: {len(d.samples) // 2} frames ({len(d.samples) / 2 / RATE:.2f}s)")
++
++out = bytearray(b"MAUD")
++out += struct.pack("<III", 1, RATE, len(CLIPS))
++out += struct.pack("<" + "I" * len(CLIPS), *[len(p) // 4 for p in pcm])
++for p in pcm:
++    out += p
++dst = os.path.join(assets, "audio.bin")
++open(dst, "wb").write(out)
++print(f"wrote {dst} ({len(out) / 1e6:.1f} MB)")

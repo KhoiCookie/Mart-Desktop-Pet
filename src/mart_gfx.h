@@ -317,7 +317,7 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
             activeSprite = mergeSpr;
             frame = mergeSpr->ms > 0 ? (int)(m.mergeT * 1000.f / mergeSpr->ms) : 0;
         }
-        if (&m == &sim.mart && sim.slideMode && slideSpr && slideSpr->frames > 0) {
+        if (sim.slideMode && slideSpr && slideSpr->frames > 0) {
             activeSprite = slideSpr;
             kx = slideKx; ky = slideKy;
             frame = slideSpr->ms > 0 ? (int)(m.animT * 1000.f / slideSpr->ms) : 0;
@@ -326,18 +326,23 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
         cv.sprite(*activeSprite, frame, m.pos.x, m.pos.y, dw * kx * sx, dh * ky * sy, m.tilt, 1.f, fastCrowd);
     };
     if (sim.slideMode && slideSpr && slideSpr->frames > 0) {
-        size_t trailCount = sim.mart.size >= 2.3f ? 2 : (sim.mart.size >= 1.5f ? 4 : 9);
-        size_t firstTrail = sim.slideTrail.size() > trailCount ? sim.slideTrail.size() - trailCount : 0;
-        int trailFrame = (int)(sim.mart.animT * 1000.f / std::max(1, slideSpr->ms));
-        float trailScale = sim.mart.size >= 2.3f ? 0.68f : 1.f;
-        for (size_t i = firstTrail; i < sim.slideTrail.size(); ++i) {
-            float alpha = 0.30f * (float)(i - firstTrail + 1) /
-                          (float)(sim.slideTrail.size() - firstTrail + 1);
-            V2 p = sim.slideTrail[i];
-            cv.sprite(*slideSpr, trailFrame,
-                      p.x, p.y, sim.drawW(sim.mart) * slideKx * trailScale, sim.drawH(sim.mart) * slideKy * trailScale,
-                      sim.mart.tilt, alpha, fastCrowd);
-        }
+        // Afterimages for every sliding Mart (shorter when it's a crowd, to keep the frame cheap).
+        auto drawTrail = [&](const Mart& m) {
+            size_t trailCount = m.size >= 2.3f ? 2 : (m.size >= 1.5f ? 4 : 9);
+            if (crowded) trailCount = std::min<size_t>(trailCount, 3);
+            size_t n = (size_t)m.trailN;
+            size_t first = n > trailCount ? n - trailCount : 0;
+            int trailFrame = (int)(m.animT * 1000.f / std::max(1, slideSpr->ms));
+            float trailScale = m.size >= 2.3f ? 0.68f : 1.f;
+            for (size_t i = first; i < n; ++i) {
+                float alpha = 0.30f * (float)(i - first + 1) / (float)(n - first + 1);
+                cv.sprite(*slideSpr, trailFrame, m.trail[i].x, m.trail[i].y,
+                          sim.drawW(m) * slideKx * trailScale, sim.drawH(m) * slideKy * trailScale,
+                          m.tilt, alpha, fastCrowd);
+            }
+        };
+        drawTrail(sim.mart);
+        for (const Mart& m : sim.extraMarts) drawTrail(m);
     }
     drawMart(sim.mart);
     for (const Mart& m : sim.extraMarts) drawMart(m);

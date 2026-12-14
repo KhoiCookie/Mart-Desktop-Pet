@@ -13,11 +13,15 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <mmsystem.h>
+#include <objbase.h>
 
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
+#include "mart_audio.h"
 #include "mart_gfx.h"
 
 using namespace mart;
@@ -25,7 +29,8 @@ using namespace mart;
 namespace {
 
 constexpr UINT WM_TRAY = WM_APP + 1;
-constexpr UINT ID_TOGGLE = 1001, ID_QUIT = 1002, ID_ADD_MART = 1003, ID_AUDIO = 1004;
+constexpr UINT ID_TOGGLE = 1001, ID_QUIT = 1002, ID_ADD_MART = 1003, ID_AUDIO = 1004, ID_SLIDE = 1005;
+constexpr UINT ID_AUDIO_DEFAULT = 2000, ID_AUDIO_DEV0 = 2001, ID_AUDIO_DEV_MAX = 2200;  // device submenu
 constexpr int HOTKEY_QUIT = 1, HOTKEY_ADD_MART = 2, HOTKEY_SLIDE = 3;
 constexpr const char* kClass = "MartOverlayWindow";
 
@@ -49,11 +54,15 @@ Sprite g_mergeSprite;
 Sprite g_slideSprite;
 Canvas g_canvas;
 Sim g_sim;
-char g_loopPath[MAX_PATH], g_slidePath[MAX_PATH], g_hitPath[MAX_PATH], g_mergePath[MAX_PATH];
 // Audio runs on its own thread (see audioThreadProc). The render loop only flips these flags.
 volatile LONG g_audioWanted = 0, g_slideWanted = 0, g_hitFlag = 0, g_mergeFlag = 0;
 volatile LONG g_quitAudio = 0, g_loopVolume = 180;
 HANDLE g_audioThread = nullptr, g_audioEvent = nullptr;
+volatile LONG g_deviceGen = 0;             // bumped whenever the user picks another output device
+std::wstring g_audioDeviceId;              // "" = system default; guarded by g_audioLock
+CRITICAL_SECTION g_audioLock;
+AudioBank g_bank;                          // PCM for all sounds, straight out of the exe's resources
+std::vector<AudioDevice> g_menuDevices;    // devices shown in the tray menu the last time it opened
 
 bool loadSprite(int id, Sprite& sprite) {
     HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(id), reinterpret_cast<LPCSTR>(RT_RCDATA));
@@ -63,72 +72,6 @@ bool loadSprite(int id, Sprite& sprite) {
     const void* p = LockResource(h);
     DWORD n = SizeofResource(nullptr, r);
     return p && parseSprite(static_cast<const uint8_t*>(p), n, sprite);
-}
-
-// Writes embedded resource `id` to %TEMP%\\MartDesktopPet\\<name> and returns true on success.
-bool extractAsset(int id, const char* name, char* out) {
-    HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(id), reinterpret_cast<LPCSTR>(RT_RCDATA));
-    if (!r) return false;
-    HGLOBAL h = LoadResource(nullptr, r);
-    const void* p = h ? LockResource(h) : nullptr;
-    DWORD n = SizeofResource(nullptr, r);
-    if (!p || !n) return false;
-
-    char dir[MAX_PATH];
-    DWORD len = GetTempPathA(MAX_PATH, dir);
-    if (!len || len > MAX_PATH - 32) return false;
-    std::strcat(dir, "MartDesktopPet");
-    CreateDirectoryA(dir, nullptr);
-    std::snprintf(out, MAX_PATH, "%s\\%s", dir, name);
-
-    // Skip rewriting if an identical-size copy is already there.
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (GetFileAttributesExA(out, GetFileExInfoStandard, &fa) && fa.nFileSizeHigh == 0 &&
-        fa.nFileSizeLow == n) return true;
-
-    HANDLE f = CreateFileA(out, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    BOOL ok = WriteFile(f, p, n, &written, nullptr);
-    CloseHandle(f);
-    return ok && written == n;
-}
-
-void assetPath(char* out, const char* name) {
-    static const struct { const char* name; int id; } kEmbedded[] = {
-        {"MartLoop.mp3", 10}, {"MartKill.mp3", 11},
-        {"Mart_Merge.mp3", 12}, {"Mart_Slide_Loop.mp3", 13},
-    };
-    for (const auto& e : kEmbedded)
-        if (std::strcmp(e.name, name) == 0 && extractAsset(e.id, name, out)) return;
-
-    char exeDir[MAX_PATH];
-    GetModuleFileNameA(nullptr, exeDir, MAX_PATH);
-    char* slash = std::strrchr(exeDir, '\\');
-    if (slash) slash[1] = '\0';
-    std::snprintf(out, MAX_PATH, "%sassets\\%s", exeDir, name);
-    if (GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES) return;
-
-    // The distributed executable lives in build/, while source assets live in
-    // the project-level assets/ directory. Also support assets beside the exe.
-    slash = std::strrchr(exeDir, '\\');
-    if (slash && slash > exeDir + 2) *slash = '\0';
-    slash = std::strrchr(exeDir, '\\');
-    if (slash) slash[1] = '\0';
-    std::snprintf(out, MAX_PATH, "%sassets\\%s", exeDir, name);
-}
-
-bool openLoop(const char* alias, const char* path) {
-    char cmd[2 * MAX_PATH + 80];
-    const char* type = std::strstr(path, ".mp3") ? " type mpegvideo" : "";
-    std::snprintf(cmd, sizeof(cmd), "open \"%s\"%s alias %s", path, type, alias);
-    if (mciSendStringA(cmd, nullptr, 0, nullptr) != 0) return false;
-    std::snprintf(cmd, sizeof(cmd), "setaudio %s volume to %d", alias,
-                  std::strcmp(alias, "martloop") == 0 ? 180 : 800);
-    mciSendStringA(cmd, nullptr, 0, nullptr);
-    std::snprintf(cmd, sizeof(cmd), "play %s repeat", alias);
-    return mciSendStringA(cmd, nullptr, 0, nullptr) == 0;
 }
 
 bool loadAudioPreference() {
@@ -149,89 +92,204 @@ void saveAudioPreference(bool enabled) {
     RegCloseKey(key);
 }
 
-// Opens a one-shot sound and leaves it paused at the start, ready for "play ... from 0".
-bool openOneShot(const char* alias, const char* path) {
-    char cmd[2 * MAX_PATH + 80];
-    const char* type = std::strstr(path, ".mp3") ? " type mpegvideo" : "";
-    std::snprintf(cmd, sizeof(cmd), "open \"%s\"%s alias %s", path, type, alias);
-    return mciSendStringA(cmd, nullptr, 0, nullptr) == 0;
+// ---- Audio log ----------------------------------------------------------------------
+// %TEMP%\MartDesktopPet\audio.log: what the audio setup did and where it failed. Only written on
+// events (open / close / errors), never per frame, and capped so it can't grow.
+FILE* g_audioLog = nullptr;
+ULONGLONG g_audioLogT0 = 0;
+int g_audioLogLines = 0;
+
+void audioLogOpen() {
+    wchar_t dir[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, dir);
+    if (!n || n > MAX_PATH - 40) return;
+    wcscat(dir, L"MartDesktopPet");
+    CreateDirectoryW(dir, nullptr);
+    wcscat(dir, L"\\audio.log");
+    g_audioLog = _wfopen(dir, L"w");
+    g_audioLogT0 = GetTickCount64();
 }
 
-void closeAllAudio() {
-    mciSendStringA("close martloop", nullptr, 0, nullptr);
-    mciSendStringA("close martslide", nullptr, 0, nullptr);
-    mciSendStringA("close marthit", nullptr, 0, nullptr);
-    mciSendStringA("close martmerge", nullptr, 0, nullptr);
+void audioLog(const char* fmt, ...) {
+    if (!g_audioLog || g_audioLogLines >= 300) return;
+    ++g_audioLogLines;
+    fprintf(g_audioLog, "[%7.2fs] ", (double)(GetTickCount64() - g_audioLogT0) / 1000.0);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_audioLog, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_audioLog);
+    fflush(g_audioLog);
 }
 
-// Every MCI call lives here. Opening an MP3 through MCI's MPEG decoder is slow, and doing it on
-// the render thread (the old playOnce: close + open + play on every hit) froze the overlay for a
-// moment whenever Mart touched the cursor. Now the one-shots are opened once up front and a hit
-// is just "play from 0" on this thread.
+std::string narrow(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+std::wstring loadAudioDevicePreference() {
+    wchar_t buf[512] = {};
+    DWORD bytes = sizeof(buf) - sizeof(wchar_t);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\MartDesktopPet", L"AudioDevice", RRF_RT_REG_SZ, nullptr,
+                     buf, &bytes) != ERROR_SUCCESS) return L"";
+    return buf;
+}
+
+void saveAudioDevicePreference(const std::wstring& id) {
+    HKEY key;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\MartDesktopPet", 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+                        &key, nullptr) != ERROR_SUCCESS) return;
+    RegSetValueExW(key, L"AudioDevice", 0, REG_SZ, reinterpret_cast<const BYTE*>(id.c_str()),
+                   (DWORD)((id.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+}
+
+std::wstring currentAudioDevice() {
+    EnterCriticalSection(&g_audioLock);
+    std::wstring id = g_audioDeviceId;
+    LeaveCriticalSection(&g_audioLock);
+    return id;
+}
+
+// id == "" means "follow the system default device".
+void setAudioDevice(const std::wstring& id) {
+    EnterCriticalSection(&g_audioLock);
+    g_audioDeviceId = id;
+    LeaveCriticalSection(&g_audioLock);
+    InterlockedIncrement(&g_deviceGen);
+    saveAudioDevicePreference(id);
+    if (g_audioEvent) SetEvent(g_audioEvent);
+}
+
+// All audio work lives on this thread: the render loop only flips the flags above. It mixes the
+// embedded PCM itself and plays it through WASAPI on whichever output device the user picked.
 DWORD WINAPI audioThreadProc(LPVOID) {
-    bool opened = false, loopOpen = false, hitOpen = false, mergeOpen = false, slideOpen = false;
-    LONG curVol = -1;
+    HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    audioLog("audio thread started (CoInitializeEx = 0x%08lX)", (unsigned long)comHr);
+    Mixer mixer;
+    mixer.setBank(g_bank);
+    AudioOutput wasapi;
+    WaveOutput wave;  // safety net, only used if WASAPI can't be opened
+    LONG seenGen = -1;
+    // 64-bit tick counts: the old 32-bit GetTickCount() compare went negative after ~25 days of
+    // uptime and the device was then never opened. 0 means "due right away".
+    ULONGLONG retryAt = 0, followAt = 0;
+    std::string lastFailure;
+
+    auto anyOpen = [&] { return wasapi.isOpen() || wave.isOpen(); };
+    auto closeAll = [&] { wasapi.close(); wave.close(); };
+    auto openWasapi = [&](const std::wstring& id) {
+        if (wasapi.open(id)) {
+            audioLog("WASAPI open OK: device %s, buffer %u frames", id.empty() ? "<system default>" : narrow(id).c_str(),
+                     (unsigned)wasapi.bufferFrames());
+            return true;
+        }
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "%s failed: 0x%08lX", wasapi.lastStage(), (unsigned long)wasapi.lastHr());
+        if (lastFailure != msg) { lastFailure = msg; audioLog("WASAPI open (%s) %s", id.empty() ? "default" : "selected device", msg); }
+        return false;
+    };
+
     while (!g_quitAudio) {
-        WaitForSingleObject(g_audioEvent, 25);
+        const bool wanted = g_audioWanted != 0;
+        WaitForSingleObject(g_audioEvent, (wanted && anyOpen()) ? 8 : 100);
         if (g_quitAudio) break;
 
-        const bool wanted = g_audioWanted != 0;
-        if (wanted && !opened) {
-            loopOpen = openLoop("martloop", g_loopPath);
-            hitOpen = openOneShot("marthit", g_hitPath);
-            mergeOpen = openOneShot("martmerge", g_mergePath);
-            opened = true;
-            curVol = -1;
-        } else if (!wanted && opened) {
-            closeAllAudio();
-            opened = loopOpen = hitOpen = mergeOpen = slideOpen = false;
-        }
-        if (!opened) {  // audio is off: swallow any queued one-shots
+        if (!wanted) {  // audio off: release the device entirely
+            if (anyOpen()) { closeAll(); mixer.reset(); audioLog("audio switched off: output released"); }
             InterlockedExchange(&g_hitFlag, 0);
             InterlockedExchange(&g_mergeFlag, 0);
             continue;
         }
 
-        const bool slideWanted = g_slideWanted != 0;
-        if (slideWanted && !slideOpen) {
-            slideOpen = openLoop("martslide", g_slidePath);
-        } else if (!slideWanted && slideOpen) {
-            mciSendStringA("close martslide", nullptr, 0, nullptr);
-            slideOpen = false;
+        const ULONGLONG now = GetTickCount64();
+        const LONG gen = g_deviceGen;
+        if (anyOpen() && gen != seenGen) { closeAll(); audioLog("output device changed by the user"); }
+
+        if (!wasapi.isOpen() && now >= retryAt) {
+            const std::wstring id = currentAudioDevice();
+            // a saved device that is unplugged / disabled falls back to the system default
+            bool ok = openWasapi(id);
+            if (!ok && !id.empty()) ok = openWasapi(L"");
+            seenGen = gen;
+            if (ok) {
+                wave.close();
+                followAt = now + 1500;
+            } else {
+                if (!wave.isOpen()) {
+                    if (wave.open()) audioLog("fallback: waveOut (default device) is playing instead");
+                    else audioLog("fallback: waveOut also failed (MMRESULT %u): no sound output available", (unsigned)wave.lastMm());
+                }
+                retryAt = now + 5000;  // keep trying to get WASAPI back
+            }
+        }
+        if (!anyOpen()) {
+            InterlockedExchange(&g_hitFlag, 0);
+            InterlockedExchange(&g_mergeFlag, 0);
+            continue;
         }
 
-        const LONG vol = g_loopVolume;
-        if (loopOpen && vol != curVol) {
-            char cmd[96];
-            std::snprintf(cmd, sizeof(cmd), "setaudio martloop volume to %ld", (long)vol);
-            mciSendStringA(cmd, nullptr, 0, nullptr);
-            curVol = vol;
+        // "System default" keeps following the default device if Windows switches it (headphones plugged in...)
+        if (wasapi.isOpen() && now >= followAt) {
+            followAt = now + 1500;
+            if (currentAudioDevice().empty()) {
+                const std::wstring def = defaultAudioDeviceId();
+                if (!def.empty() && def != wasapi.deviceId()) {
+                    audioLog("system default device changed: following it");
+                    wasapi.close();
+                    continue;
+                }
+            }
         }
 
-        if (InterlockedExchange(&g_hitFlag, 0) && hitOpen)
-            mciSendStringA("play marthit from 0", nullptr, 0, nullptr);
-        if (InterlockedExchange(&g_mergeFlag, 0) && mergeOpen)
-            mciSendStringA("play martmerge from 0", nullptr, 0, nullptr);
+        mixer.setLoopGain((float)g_loopVolume / 1000.f);
+        mixer.setSlide(g_slideWanted != 0);
+        if (InterlockedExchange(&g_hitFlag, 0)) mixer.trigger(Mixer::Hit);
+        if (InterlockedExchange(&g_mergeFlag, 0)) mixer.trigger(Mixer::Merge);
+        const bool ok = wasapi.isOpen() ? wasapi.pump(mixer) : wave.pump(mixer);
+        if (!ok) {  // device vanished / format changed: reopen shortly
+            if (wasapi.isOpen()) audioLog("WASAPI stream lost (%s: 0x%08lX), reopening", wasapi.lastStage(), (unsigned long)wasapi.lastHr());
+            else audioLog("waveOut stream lost (MMRESULT %u), reopening", (unsigned)wave.lastMm());
+            closeAll();
+            retryAt = now + 300;
+        }
     }
-    closeAllAudio();
+    closeAll();
+    CoUninitialize();
     return 0;
 }
 
 void startAudio() {
+    InitializeCriticalSection(&g_audioLock);
+    audioLogOpen();
+    g_audioDeviceId = loadAudioDevicePreference();
+    if (HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(20), reinterpret_cast<LPCSTR>(RT_RCDATA))) {
+        HGLOBAL h = LoadResource(nullptr, r);
+        const void* p = h ? LockResource(h) : nullptr;
+        if (p) g_bank = parseAudioBank(static_cast<const uint8_t*>(p), SizeofResource(nullptr, r));
+    }
+    audioLog("Mart audio: bank %s (loop %zu, hit %zu, merge %zu, slide %zu frames), audio %s, saved device \"%s\"",
+             g_bank.ok ? "OK" : "FAILED TO LOAD", g_bank.clip[0].frames, g_bank.clip[1].frames,
+             g_bank.clip[2].frames, g_bank.clip[3].frames, g_audioEnabled ? "on" : "off",
+             narrow(g_audioDeviceId).c_str());
     g_audioWanted = g_audioEnabled ? 1 : 0;
     g_slideWanted = g_sim.slideMode ? 1 : 0;
     g_audioEvent = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-    if (g_audioEvent) g_audioThread = CreateThread(nullptr, 0, audioThreadProc, nullptr, 0, nullptr);
+    if (g_bank.ok && g_audioEvent) g_audioThread = CreateThread(nullptr, 0, audioThreadProc, nullptr, 0, nullptr);
 }
 
 void stopAudio() {
-    if (!g_audioThread) return;
-    InterlockedExchange(&g_quitAudio, 1);
-    SetEvent(g_audioEvent);
-    WaitForSingleObject(g_audioThread, 2000);
-    CloseHandle(g_audioThread);
-    CloseHandle(g_audioEvent);
-    g_audioThread = g_audioEvent = nullptr;
+    if (g_audioThread) {
+        InterlockedExchange(&g_quitAudio, 1);
+        SetEvent(g_audioEvent);
+        WaitForSingleObject(g_audioThread, 2000);
+        CloseHandle(g_audioThread);
+        g_audioThread = nullptr;
+    }
+    if (g_audioEvent) { CloseHandle(g_audioEvent); g_audioEvent = nullptr; }
 }
 
 void updateAudio(bool hit, bool merged, V2 cursor) {
@@ -389,11 +447,35 @@ void addTrayIcon() {
     Shell_NotifyIconA(NIM_ADD, &g_nid);
 }
 
+std::wstring menuLabel(std::wstring name) {  // '&' would be read as an accelerator marker
+    for (size_t i = 0; i < name.size(); ++i)
+        if (name[i] == L'&') name.insert(i++, 1, L'&');
+    return name;
+}
+
 void showTrayMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuA(m, MF_STRING | (g_hitsEnabled ? MF_CHECKED : 0), ID_TOGGLE, "Mart hits the cursor");
+    AppendMenuA(m, MF_STRING | (g_sim.slideMode ? MF_CHECKED : 0), ID_SLIDE, "Mart Slide  (Ctrl+Alt+Shift+M)");
     AppendMenuA(m, MF_STRING, ID_ADD_MART, "Open another Mart  (Ctrl+Alt+M)");
+    AppendMenuA(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuA(m, MF_STRING | (g_audioEnabled ? MF_CHECKED : 0), ID_AUDIO, "Audio");
+
+    // Audio output device dropdown: "System default" + every active playback device
+    HMENU dm = CreatePopupMenu();
+    g_menuDevices = listAudioDevices();
+    if (g_menuDevices.size() > ID_AUDIO_DEV_MAX - ID_AUDIO_DEV0) g_menuDevices.resize(ID_AUDIO_DEV_MAX - ID_AUDIO_DEV0);
+    const std::wstring selected = currentAudioDevice();
+    bool selectedExists = false;
+    for (const AudioDevice& d : g_menuDevices) selectedExists |= (d.id == selected);
+    AppendMenuW(dm, MF_STRING | ((selected.empty() || !selectedExists) ? MF_CHECKED : 0), ID_AUDIO_DEFAULT,
+                L"System default");
+    if (!g_menuDevices.empty()) AppendMenuW(dm, MF_SEPARATOR, 0, nullptr);
+    for (size_t i = 0; i < g_menuDevices.size(); ++i)
+        AppendMenuW(dm, MF_STRING | (g_menuDevices[i].id == selected ? MF_CHECKED : 0),
+                    (UINT_PTR)(ID_AUDIO_DEV0 + i), menuLabel(g_menuDevices[i].name).c_str());
+    AppendMenuW(m, MF_STRING | MF_POPUP | (g_audioEnabled ? 0 : MF_GRAYED), (UINT_PTR)dm, L"Audio output device");
+
     AppendMenuA(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuA(m, MF_STRING, ID_QUIT, "Quit Mart  (Ctrl+Alt+Q)");
     POINT pt;
@@ -401,7 +483,7 @@ void showTrayMenu() {
     SetForegroundWindow(g_hwnd);
     TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, nullptr);
     PostMessage(g_hwnd, WM_NULL, 0, 0);
-    DestroyMenu(m);
+    DestroyMenu(m);  // also destroys the device submenu
 }
 
 LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -419,6 +501,12 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (LOWORD(wp) == ID_TOGGLE) g_hitsEnabled = !g_hitsEnabled;
             else if (LOWORD(wp) == ID_ADD_MART) { POINT p; GetCursorPos(&p); g_sim.addMart(V2((float)p.x, (float)p.y - g_sim.drawH())); }
             else if (LOWORD(wp) == ID_AUDIO) setAudioEnabled(!g_audioEnabled);
+            else if (LOWORD(wp) == ID_SLIDE) g_sim.slideMode = !g_sim.slideMode;
+            else if (LOWORD(wp) == ID_AUDIO_DEFAULT) setAudioDevice(L"");
+            else if (LOWORD(wp) >= ID_AUDIO_DEV0 && LOWORD(wp) < ID_AUDIO_DEV_MAX) {
+                size_t i = LOWORD(wp) - ID_AUDIO_DEV0;
+                if (i < g_menuDevices.size()) setAudioDevice(g_menuDevices[i].id);
+            }
             else if (LOWORD(wp) == ID_QUIT) g_running = false;
             return 0;
         case WM_DISPLAYCHANGE:
@@ -453,6 +541,7 @@ double nowSeconds() {
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
     makeDpiAware();
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // device list for the tray menu
     if (cmdLine && std::strstr(cmdLine, "--full")) g_fullUpdate = true;
 
     if (!loadSprite(1, g_sprite) || !loadSprite(2, g_mergeSprite) || !loadSprite(3, g_slideSprite)) {
@@ -482,10 +571,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
     RegisterHotKey(g_hwnd, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q');
     RegisterHotKey(g_hwnd, HOTKEY_ADD_MART, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M');
     RegisterHotKey(g_hwnd, HOTKEY_SLIDE, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'M');
-    assetPath(g_loopPath, "MartLoop.mp3");
-    assetPath(g_hitPath, "MartKill.mp3");
-    assetPath(g_mergePath, "Mart_Merge.mp3");
-    assetPath(g_slidePath, "Mart_Slide_Loop.mp3");
     g_audioEnabled = loadAudioPreference();
     g_icon = makeIcon();
     addTrayIcon();
@@ -576,6 +661,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
     UnregisterHotKey(g_hwnd, HOTKEY_ADD_MART);
     UnregisterHotKey(g_hwnd, HOTKEY_SLIDE);
     stopAudio();
+    CoUninitialize();
     DestroyWindow(g_hwnd);
     destroySurface();
     if (g_icon) DestroyIcon(g_icon);
