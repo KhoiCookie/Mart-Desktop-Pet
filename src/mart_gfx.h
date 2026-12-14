@@ -275,6 +275,12 @@ inline Col sparkColour(float t) {  // t = remaining life 1..0
 inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Sprite* mergeSpr = nullptr, const Sprite* slideSpr = nullptr) {
     const float S = sim.cfg.scale;
 
+    // The slide art is a different shape from the idle art (wider, shorter) but was drawn on the
+    // same 200x200 canvas at the same scale. Sim sizes Mart from the idle sprite's aspect, so size
+    // the slide sprite relative to the idle one, otherwise it gets squeezed into the idle box.
+    const float slideKx = (slideSpr && spr.w > 0) ? (float)slideSpr->w / (float)spr.w : 1.f;
+    const float slideKy = (slideSpr && spr.h > 0) ? (float)slideSpr->h / (float)spr.h : 1.f;
+
     for (const Particle& p : sim.parts) {
         float t = p.life / p.maxLife;
         Col c{(float)p.r, (float)p.g, (float)p.b};
@@ -304,6 +310,7 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
             cv.glow(m.pos.x, m.pos.y + 0.1f * dh,
                     std::min(dw * 0.85f, sim.drawW() * 0.85f), {90, 190, 255}, 0.10f);
         const Sprite* activeSprite = &spr;
+        float kx = 1.f, ky = 1.f;
         int frame = spr.ms > 0 ? (int)(m.animT * 1000.f / spr.ms) : 0;
         if (mergeSpr && mergeSpr->frames > 0 && m.mergeT >= 0.f &&
             m.mergeT < mergeSpr->frames * mergeSpr->ms / 1000.f) {
@@ -312,10 +319,11 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
         }
         if (&m == &sim.mart && sim.slideMode && slideSpr && slideSpr->frames > 0) {
             activeSprite = slideSpr;
+            kx = slideKx; ky = slideKy;
             frame = slideSpr->ms > 0 ? (int)(m.animT * 1000.f / slideSpr->ms) : 0;
         }
         float sx = 1.f + m.sq * 0.5f, sy = 1.f - m.sq * 0.5f;
-        cv.sprite(*activeSprite, frame, m.pos.x, m.pos.y, dw * sx, dh * sy, m.tilt, 1.f, fastCrowd);
+        cv.sprite(*activeSprite, frame, m.pos.x, m.pos.y, dw * kx * sx, dh * ky * sy, m.tilt, 1.f, fastCrowd);
     };
     if (sim.slideMode && slideSpr && slideSpr->frames > 0) {
         size_t trailCount = sim.mart.size >= 2.3f ? 2 : (sim.mart.size >= 1.5f ? 4 : 9);
@@ -327,7 +335,7 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
                           (float)(sim.slideTrail.size() - firstTrail + 1);
             V2 p = sim.slideTrail[i];
             cv.sprite(*slideSpr, trailFrame,
-                      p.x, p.y, sim.drawW(sim.mart) * trailScale, sim.drawH(sim.mart) * trailScale,
+                      p.x, p.y, sim.drawW(sim.mart) * slideKx * trailScale, sim.drawH(sim.mart) * slideKy * trailScale,
                       sim.mart.tilt, alpha, fastCrowd);
         }
     }

@@ -1,0 +1,563 @@
+diff --git a/README.md b/README.md
+index 597e7f4..442f0b7 100644
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,10 @@ Double-click `Mart.exe`. No installer, no DLLs.
+ * **Ctrl+Alt+Q** quits from anywhere
+ * Mart won't hit while you're holding a mouse button (so he can't fling a window you're dragging)
+ 
++## Slide mode
++
++**Ctrl+Alt+Shift+M** toggles Mart Slide. In slide mode Mart acts like a nextbot: he circles your cursor, stops for a beat to wind up, then locks on and charges. After a hit he circles again, and he won't lock on while the cursor is still flying around (wiggle it back under control first).
++
+ ## Tuning
+ Everything is in `Config` at the top of `src/mart_sim.h`:
+ launchSpeed, martMaxSpeed, martTurnRate, hitCooldown, brakePerWiggle, wiggleMinSpeed, ...
+diff --git a/mart.rc b/mart.rc
+index 3651c16..8c00a10 100644
+--- a/mart.rc
++++ b/mart.rc
+@@ -4,3 +4,8 @@
+ 2 RCDATA "assets/merge_frames.bin"
+ 3 RCDATA "assets/slide_frames.bin"
+ 1 ICON "mart_icon.ico"
++// Audio is embedded as well and extracted to %TEMP% at launch (MCI needs a real file).
++10 RCDATA "assets/MartLoop.mp3"
++11 RCDATA "assets/MartKill.mp3"
++12 RCDATA "assets/Mart_Merge.mp3"
++13 RCDATA "assets/Mart_Slide_Loop.mp3"
+diff --git a/src/main.cpp b/src/main.cpp
+index 6883b55..7902a11 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -50,8 +50,10 @@ Sprite g_slideSprite;
+ Canvas g_canvas;
+ Sim g_sim;
+ char g_loopPath[MAX_PATH], g_slidePath[MAX_PATH], g_hitPath[MAX_PATH], g_mergePath[MAX_PATH];
+-bool g_loopOpen = false, g_slideOpen = false;
+-bool g_wasSliding = false;
++// Audio runs on its own thread (see audioThreadProc). The render loop only flips these flags.
++volatile LONG g_audioWanted = 0, g_slideWanted = 0, g_hitFlag = 0, g_mergeFlag = 0;
++volatile LONG g_quitAudio = 0, g_loopVolume = 180;
++HANDLE g_audioThread = nullptr, g_audioEvent = nullptr;
+ 
+ bool loadSprite(int id, Sprite& sprite) {
+     HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(id), reinterpret_cast<LPCSTR>(RT_RCDATA));
+@@ -63,7 +65,44 @@ bool loadSprite(int id, Sprite& sprite) {
+     return p && parseSprite(static_cast<const uint8_t*>(p), n, sprite);
+ }
+ 
++// Writes embedded resource `id` to %TEMP%\\MartDesktopPet\\<name> and returns true on success.
++bool extractAsset(int id, const char* name, char* out) {
++    HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(id), reinterpret_cast<LPCSTR>(RT_RCDATA));
++    if (!r) return false;
++    HGLOBAL h = LoadResource(nullptr, r);
++    const void* p = h ? LockResource(h) : nullptr;
++    DWORD n = SizeofResource(nullptr, r);
++    if (!p || !n) return false;
++
++    char dir[MAX_PATH];
++    DWORD len = GetTempPathA(MAX_PATH, dir);
++    if (!len || len > MAX_PATH - 32) return false;
++    std::strcat(dir, "MartDesktopPet");
++    CreateDirectoryA(dir, nullptr);
++    std::snprintf(out, MAX_PATH, "%s\\%s", dir, name);
++
++    // Skip rewriting if an identical-size copy is already there.
++    WIN32_FILE_ATTRIBUTE_DATA fa;
++    if (GetFileAttributesExA(out, GetFileExInfoStandard, &fa) && fa.nFileSizeHigh == 0 &&
++        fa.nFileSizeLow == n) return true;
++
++    HANDLE f = CreateFileA(out, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
++                           FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (f == INVALID_HANDLE_VALUE) return false;
++    DWORD written = 0;
++    BOOL ok = WriteFile(f, p, n, &written, nullptr);
++    CloseHandle(f);
++    return ok && written == n;
++}
++
+ void assetPath(char* out, const char* name) {
++    static const struct { const char* name; int id; } kEmbedded[] = {
++        {"MartLoop.mp3", 10}, {"MartKill.mp3", 11},
++        {"Mart_Merge.mp3", 12}, {"Mart_Slide_Loop.mp3", 13},
++    };
++    for (const auto& e : kEmbedded)
++        if (std::strcmp(e.name, name) == 0 && extractAsset(e.id, name, out)) return;
++
+     char exeDir[MAX_PATH];
+     GetModuleFileNameA(nullptr, exeDir, MAX_PATH);
+     char* slash = std::strrchr(exeDir, '\\');
+@@ -92,12 +131,6 @@ bool openLoop(const char* alias, const char* path) {
+     return mciSendStringA(cmd, nullptr, 0, nullptr) == 0;
+ }
+ 
+-void setLoopVolume(const char* alias, int volume) {
+-    char cmd[96];
+-    std::snprintf(cmd, sizeof(cmd), "setaudio %s volume to %d", alias, volume);
+-    mciSendStringA(cmd, nullptr, 0, nullptr);
+-}
+-
+ bool loadAudioPreference() {
+     DWORD enabled = 1, bytes = sizeof(enabled);
+     DWORD type = 0;
+@@ -116,15 +149,89 @@ void saveAudioPreference(bool enabled) {
+     RegCloseKey(key);
+ }
+ 
+-void playOnce(const char* alias, const char* path) {
++// Opens a one-shot sound and leaves it paused at the start, ready for "play ... from 0".
++bool openOneShot(const char* alias, const char* path) {
+     char cmd[2 * MAX_PATH + 80];
+-    std::snprintf(cmd, sizeof(cmd), "close %s", alias);
+-    mciSendStringA(cmd, nullptr, 0, nullptr);
+     const char* type = std::strstr(path, ".mp3") ? " type mpegvideo" : "";
+     std::snprintf(cmd, sizeof(cmd), "open \"%s\"%s alias %s", path, type, alias);
+-    if (mciSendStringA(cmd, nullptr, 0, nullptr) != 0) return;
+-    std::snprintf(cmd, sizeof(cmd), "play %s", alias);
+-    mciSendStringA(cmd, nullptr, 0, nullptr);
++    return mciSendStringA(cmd, nullptr, 0, nullptr) == 0;
++}
++
++void closeAllAudio() {
++    mciSendStringA("close martloop", nullptr, 0, nullptr);
++    mciSendStringA("close martslide", nullptr, 0, nullptr);
++    mciSendStringA("close marthit", nullptr, 0, nullptr);
++    mciSendStringA("close martmerge", nullptr, 0, nullptr);
++}
++
++// Every MCI call lives here. Opening an MP3 through MCI's MPEG decoder is slow, and doing it on
++// the render thread (the old playOnce: close + open + play on every hit) froze the overlay for a
++// moment whenever Mart touched the cursor. Now the one-shots are opened once up front and a hit
++// is just "play from 0" on this thread.
++DWORD WINAPI audioThreadProc(LPVOID) {
++    bool opened = false, loopOpen = false, hitOpen = false, mergeOpen = false, slideOpen = false;
++    LONG curVol = -1;
++    while (!g_quitAudio) {
++        WaitForSingleObject(g_audioEvent, 25);
++        if (g_quitAudio) break;
++
++        const bool wanted = g_audioWanted != 0;
++        if (wanted && !opened) {
++            loopOpen = openLoop("martloop", g_loopPath);
++            hitOpen = openOneShot("marthit", g_hitPath);
++            mergeOpen = openOneShot("martmerge", g_mergePath);
++            opened = true;
++            curVol = -1;
++        } else if (!wanted && opened) {
++            closeAllAudio();
++            opened = loopOpen = hitOpen = mergeOpen = slideOpen = false;
++        }
++        if (!opened) {  // audio is off: swallow any queued one-shots
++            InterlockedExchange(&g_hitFlag, 0);
++            InterlockedExchange(&g_mergeFlag, 0);
++            continue;
++        }
++
++        const bool slideWanted = g_slideWanted != 0;
++        if (slideWanted && !slideOpen) {
++            slideOpen = openLoop("martslide", g_slidePath);
++        } else if (!slideWanted && slideOpen) {
++            mciSendStringA("close martslide", nullptr, 0, nullptr);
++            slideOpen = false;
++        }
++
++        const LONG vol = g_loopVolume;
++        if (loopOpen && vol != curVol) {
++            char cmd[96];
++            std::snprintf(cmd, sizeof(cmd), "setaudio martloop volume to %ld", (long)vol);
++            mciSendStringA(cmd, nullptr, 0, nullptr);
++            curVol = vol;
++        }
++
++        if (InterlockedExchange(&g_hitFlag, 0) && hitOpen)
++            mciSendStringA("play marthit from 0", nullptr, 0, nullptr);
++        if (InterlockedExchange(&g_mergeFlag, 0) && mergeOpen)
++            mciSendStringA("play martmerge from 0", nullptr, 0, nullptr);
++    }
++    closeAllAudio();
++    return 0;
++}
++
++void startAudio() {
++    g_audioWanted = g_audioEnabled ? 1 : 0;
++    g_slideWanted = g_sim.slideMode ? 1 : 0;
++    g_audioEvent = CreateEventA(nullptr, FALSE, FALSE, nullptr);
++    if (g_audioEvent) g_audioThread = CreateThread(nullptr, 0, audioThreadProc, nullptr, 0, nullptr);
++}
++
++void stopAudio() {
++    if (!g_audioThread) return;
++    InterlockedExchange(&g_quitAudio, 1);
++    SetEvent(g_audioEvent);
++    WaitForSingleObject(g_audioThread, 2000);
++    CloseHandle(g_audioThread);
++    CloseHandle(g_audioEvent);
++    g_audioThread = g_audioEvent = nullptr;
+ }
+ 
+ void updateAudio(bool hit, bool merged, V2 cursor) {
+@@ -132,36 +239,20 @@ void updateAudio(bool hit, bool merged, V2 cursor) {
+     float dist = (cursor - g_sim.bodyCenter()).len();
+     float reach = g_sim.drawH() * 3.2f;
+     float proximity = clampf(1.f - dist / reach, 0.f, 1.f);
+-    if (g_loopOpen) setLoopVolume("martloop", (int)(180 + proximity * 620));
+-    if (g_slideOpen) setLoopVolume("martslide", 800);
+-    if (hit) playOnce("marthit", g_hitPath);
+-    if (merged) playOnce("martmerge", g_mergePath);
+-    if (g_sim.slideMode != g_wasSliding) {
+-        if (g_sim.slideMode) {
+-            g_slideOpen = openLoop("martslide", g_slidePath);
+-        } else if (g_slideOpen) {
+-            mciSendStringA("close martslide", nullptr, 0, nullptr);
+-            g_slideOpen = false;
+-        }
+-        g_wasSliding = g_sim.slideMode;
+-    }
++    InterlockedExchange(&g_loopVolume, (LONG)(180 + proximity * 620));
++    InterlockedExchange(&g_slideWanted, g_sim.slideMode ? 1 : 0);
++    if (hit) InterlockedExchange(&g_hitFlag, 1);
++    if (merged) InterlockedExchange(&g_mergeFlag, 1);
++    if ((hit || merged) && g_audioEvent) SetEvent(g_audioEvent);  // wake the worker now
+ }
+ 
+ void setAudioEnabled(bool enabled) {
+     if (g_audioEnabled == enabled) return;
+     g_audioEnabled = enabled;
+     saveAudioPreference(enabled);
+-    if (!enabled) {
+-        mciSendStringA("close martloop", nullptr, 0, nullptr);
+-        mciSendStringA("close martslide", nullptr, 0, nullptr);
+-        mciSendStringA("close marthit", nullptr, 0, nullptr);
+-        mciSendStringA("close martmerge", nullptr, 0, nullptr);
+-        g_loopOpen = g_slideOpen = false;
+-    } else {
+-        g_loopOpen = openLoop("martloop", g_loopPath);
+-        g_slideOpen = g_sim.slideMode && openLoop("martslide", g_slidePath);
+-    }
+-    g_wasSliding = g_sim.slideMode;
++    InterlockedExchange(&g_slideWanted, g_sim.slideMode ? 1 : 0);
++    InterlockedExchange(&g_audioWanted, enabled ? 1 : 0);
++    if (g_audioEvent) SetEvent(g_audioEvent);
+ }
+ 
+ void destroySurface() {
+@@ -405,7 +496,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
+     GetCursorPos(&cp);
+     float scale = clampf((float)GetSystemMetrics(SM_CYSCREEN) / 1080.f, 0.6f, 3.f);
+     g_sim.init(scale, monitorRectAt(cp), cp.x, cp.y, (float)g_sprite.w / (float)g_sprite.h);
+-    if (g_audioEnabled) g_loopOpen = openLoop("martloop", g_loopPath);
++    startAudio();
+ 
+     double prev = nowSeconds(), lastTopmost = prev;
+     bool firstFrame = true;
+@@ -484,10 +575,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
+     UnregisterHotKey(g_hwnd, HOTKEY_QUIT);
+     UnregisterHotKey(g_hwnd, HOTKEY_ADD_MART);
+     UnregisterHotKey(g_hwnd, HOTKEY_SLIDE);
+-    mciSendStringA("close martloop", nullptr, 0, nullptr);
+-    mciSendStringA("close martslide", nullptr, 0, nullptr);
+-    mciSendStringA("close marthit", nullptr, 0, nullptr);
+-    mciSendStringA("close martmerge", nullptr, 0, nullptr);
++    stopAudio();
+     DestroyWindow(g_hwnd);
+     destroySurface();
+     if (g_icon) DestroyIcon(g_icon);
+diff --git a/src/mart_gfx.h b/src/mart_gfx.h
+index 4e10031..be3adef 100644
+--- a/src/mart_gfx.h
++++ b/src/mart_gfx.h
+@@ -275,6 +275,12 @@ inline Col sparkColour(float t) {  // t = remaining life 1..0
+ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Sprite* mergeSpr = nullptr, const Sprite* slideSpr = nullptr) {
+     const float S = sim.cfg.scale;
+ 
++    // The slide art is a different shape from the idle art (wider, shorter) but was drawn on the
++    // same 200x200 canvas at the same scale. Sim sizes Mart from the idle sprite's aspect, so size
++    // the slide sprite relative to the idle one, otherwise it gets squeezed into the idle box.
++    const float slideKx = (slideSpr && spr.w > 0) ? (float)slideSpr->w / (float)spr.w : 1.f;
++    const float slideKy = (slideSpr && spr.h > 0) ? (float)slideSpr->h / (float)spr.h : 1.f;
++
+     for (const Particle& p : sim.parts) {
+         float t = p.life / p.maxLife;
+         Col c{(float)p.r, (float)p.g, (float)p.b};
+@@ -304,6 +310,7 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
+             cv.glow(m.pos.x, m.pos.y + 0.1f * dh,
+                     std::min(dw * 0.85f, sim.drawW() * 0.85f), {90, 190, 255}, 0.10f);
+         const Sprite* activeSprite = &spr;
++        float kx = 1.f, ky = 1.f;
+         int frame = spr.ms > 0 ? (int)(m.animT * 1000.f / spr.ms) : 0;
+         if (mergeSpr && mergeSpr->frames > 0 && m.mergeT >= 0.f &&
+             m.mergeT < mergeSpr->frames * mergeSpr->ms / 1000.f) {
+@@ -312,10 +319,11 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
+         }
+         if (&m == &sim.mart && sim.slideMode && slideSpr && slideSpr->frames > 0) {
+             activeSprite = slideSpr;
++            kx = slideKx; ky = slideKy;
+             frame = slideSpr->ms > 0 ? (int)(m.animT * 1000.f / slideSpr->ms) : 0;
+         }
+         float sx = 1.f + m.sq * 0.5f, sy = 1.f - m.sq * 0.5f;
+-        cv.sprite(*activeSprite, frame, m.pos.x, m.pos.y, dw * sx, dh * sy, m.tilt, 1.f, fastCrowd);
++        cv.sprite(*activeSprite, frame, m.pos.x, m.pos.y, dw * kx * sx, dh * ky * sy, m.tilt, 1.f, fastCrowd);
+     };
+     if (sim.slideMode && slideSpr && slideSpr->frames > 0) {
+         size_t trailCount = sim.mart.size >= 2.3f ? 2 : (sim.mart.size >= 1.5f ? 4 : 9);
+@@ -327,7 +335,7 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
+                           (float)(sim.slideTrail.size() - firstTrail + 1);
+             V2 p = sim.slideTrail[i];
+             cv.sprite(*slideSpr, trailFrame,
+-                      p.x, p.y, sim.drawW(sim.mart) * trailScale, sim.drawH(sim.mart) * trailScale,
++                      p.x, p.y, sim.drawW(sim.mart) * slideKx * trailScale, sim.drawH(sim.mart) * slideKy * trailScale,
+                       sim.mart.tilt, alpha, fastCrowd);
+         }
+     }
+diff --git a/src/mart_sim.h b/src/mart_sim.h
+index 7280493..d1b050c 100644
+--- a/src/mart_sim.h
++++ b/src/mart_sim.h
+@@ -66,6 +66,22 @@ struct Config {
+     float brakePerWiggle = 0.62f;   // speed multiplier for every direction reversal
+     float wiggleMinSpeed = 160.f;   // px/s of mouse motion that counts as a deliberate stroke
+ 
++    // Slide mode ("nextbot"): Mart circles the cursor, winds up, then locks on and charges.
++    // He steers his velocity directly: fast turning, strong acceleration and hard braking.
++    float slideOrbitSpeed  = 520.f;   // px/s while circling
++    float slideChargeSpeed = 800.f;   // px/s once locked on
++    float slideOrbitRadius = 230.f;   // px, distance he tries to keep while circling
++    float slideOrbitTurn   = 5.5f;    // rad/s steering while circling
++    float slideChargeTurn  = 7.5f;    // rad/s steering while locked on / charging
++    float slideAccel       = 1000.f;  // px/s^2
++    float slideChargeAccel = 2800.f;  // px/s^2 during the lunge, so he reaches full speed in a short dash
++    float slideBrake       = 2200.f;  // px/s^2 (wind-up stop, slowing down)
++    float slideLockTime    = 0.40f;   // s of wind-up before the charge
++    float slideOrbitMinT   = 0.9f;    // s, minimum time spent circling before a lock-on
++    float slideChargeMaxT  = 1.6f;    // s, give up a charge that misses and circle again
++    float slideSweepMin    = 1.5f;    // half-turns around the cursor needed before locking on...
++    float slideSweepMax    = 3.0f;    // ...picked at random in this range each time
++
+     float S(float v) const { return v * scale; }
+ };
+ 
+@@ -180,6 +196,13 @@ public:
+     std::vector<V2> slideTrail;
+     float slideTrailT = 0;
+ 
++    enum class SlidePhase : uint8_t { Orbit, Lock, Charge };
++    SlidePhase slidePhase = SlidePhase::Orbit;
++    bool slideAiReady = false;      // false until slide mode starts a fresh orbit
++    float slidePhaseT = 0;          // time in the current phase
++    float slideDir = 1.f;           // +1 / -1: which way he circles
++    float slideSweep = 0, slideSweepNeed = 0, slideLastTheta = 0;  // radians swept around the cursor
++
+     static constexpr size_t kMaxParts = 3500;
+ 
+     void init(float scale, Rect startMonitor, int cx, int cy, float spriteAspect) {
+@@ -269,24 +292,111 @@ public:
+     }
+ 
+     // ---- Mart ------------------------------------------------------------
++    void beginOrbit(V2 bc, V2 target) {
++        slidePhase = SlidePhase::Orbit;
++        slidePhaseT = 0;
++        slideSweep = 0;
++        slideDir = rng.f() < 0.5f ? -1.f : 1.f;
++        slideSweepNeed = rng.range(cfg.slideSweepMin, cfg.slideSweepMax) * kPi;
++        V2 r = bc - target;
++        slideLastTheta = std::atan2(r.y, r.x);
++    }
++
++    // Slide-mode brain. Fills in how Mart wants to steer this frame.
++    //   Orbit : circle the cursor at ~slideOrbitRadius until he has swept enough of a circle
++    //   Lock  : brake, face the cursor and wind up (a short, readable telegraph)
++    //   Charge: home in on the cursor at full speed until he hits (or misses and re-circles)
++    void slideAI(float dt, V2 target, bool canHit, float& want, float& turn, float& wantSpeed,
++                 float& accUp, float& accDown) {
++        Mart& m = mart;
++        V2 bc = bodyCenter();
++        if (!slideAiReady) { beginOrbit(bc, target); slideAiReady = true; }
++        slidePhaseT += dt;
++        // No lock-on while the cursor is flying around as a bullet: he can't catch it anyway,
++        // so he keeps circling/tailing it until the user has wiggled it back under control.
++        canHit = canHit && !bullet.active;
++
++        V2 r = bc - target;
++        float d = r.len();
++        float R = S(cfg.slideOrbitRadius);
++        V2 radial = d > 1e-3f ? r * (1.f / d) : V2(std::cos(m.ang), std::sin(m.ang));  // away from cursor
++        V2 toCursor = radial * -1.f;
++
++        accUp = S(cfg.slideAccel);
++        accDown = S(cfg.slideBrake);
++
++        switch (slidePhase) {
++        case SlidePhase::Orbit: {
++            // count how much of a circle he has actually gone around (only while close enough to count)
++            float theta = std::atan2(r.y, r.x);
++            if (d < R * 1.6f) slideSweep += std::fabs(wrapPi(theta - slideLastTheta));
++            slideLastTheta = theta;
++
++            V2 desired;
++            if (d > R * 1.8f) {
++                desired = toCursor;  // too far away to circle: close the gap first
++            } else {
++                V2 tang(-radial.y * slideDir, radial.x * slideDir);
++                float err = clampf((R - d) / R, -1.f, 1.f);  // >0 means he is too close
++                desired = (tang + radial * (err * 1.6f)).norm();
++            }
++            want = std::atan2(desired.y, desired.x);
++            turn = cfg.slideOrbitTurn;
++            wantSpeed = S(cfg.slideOrbitSpeed);
++            if (canHit && slidePhaseT >= cfg.slideOrbitMinT && slideSweep >= slideSweepNeed) {
++                slidePhase = SlidePhase::Lock;
++                slidePhaseT = 0;
++                m.sqv -= 5.f;  // little crouch: the wind-up
++            }
++            break;
++        }
++        case SlidePhase::Lock:
++            want = d > 1e-3f ? std::atan2(toCursor.y, toCursor.x) : m.ang;
++            turn = cfg.slideChargeTurn;
++            wantSpeed = S(30.f);
++            if (!canHit) beginOrbit(bc, target);
++            else if (slidePhaseT >= cfg.slideLockTime) {
++                slidePhase = SlidePhase::Charge;
++                slidePhaseT = 0;
++                m.sqv += 7.f;  // lunge
++            }
++            break;
++        case SlidePhase::Charge:
++            want = d > 1e-3f ? std::atan2(toCursor.y, toCursor.x) : m.ang;
++            turn = cfg.slideChargeTurn;
++            wantSpeed = S(cfg.slideChargeSpeed);
++            accUp = S(cfg.slideChargeAccel);
++            // hit (cooldown starts), button held, or he missed: back to circling
++            if (!canHit || slidePhaseT >= cfg.slideChargeMaxT) beginOrbit(bc, target);
++            break;
++        }
++    }
++
+     void stepMart(float dt, V2 target, bool canHit) {
+         Mart& m = mart;
+         V2 to = target - bodyCenter();
+         float dist = to.len();
+         float want = dist > 1e-3f ? std::atan2(to.y, to.x) : m.ang;
+         float diff = wrapPi(want - m.ang);
+-        float maxTurn = cfg.martTurnRate * (slideMode ? 0.24f : 1.f) * dt;
+-        m.ang += clampf(diff, -maxTurn, maxTurn);
++        float turn = cfg.martTurnRate;
++        float wantSpeed = S(cfg.martMaxSpeed);
++        float accUp = S(cfg.martAccel), accDown = accUp * 2.5f;
+ 
+-        float wantSpeed = S(cfg.martMaxSpeed) * (slideMode ? 4.2f : 1.f);
+-        // Slow down when he has to turn sharply close to the target, otherwise a
+-        // turn-rate-limited chaser can orbit its target forever.
+-        if (!slideMode && dist < S(240.f)) wantSpeed *= 0.3f + 0.7f * std::max(0.f, std::cos(diff));
+-        // When he can't hit (cooldown / you're holding a button) he just hovers near you.
+-        if (!canHit && !slideMode) wantSpeed *= clampf((dist - S(40.f)) / S(160.f), 0.12f, 1.f);
++        if (slideMode) {
++            slideAI(dt, target, canHit, want, turn, wantSpeed, accUp, accDown);
++            diff = wrapPi(want - m.ang);
++        } else {
++            slideAiReady = false;  // next slide session starts with a fresh orbit
++            // Slow down when he has to turn sharply close to the target, otherwise a
++            // turn-rate-limited chaser can orbit its target forever.
++            if (dist < S(240.f)) wantSpeed *= 0.3f + 0.7f * std::max(0.f, std::cos(diff));
++            // When he can't hit (cooldown / you're holding a button) he just hovers near you.
++            if (!canHit) wantSpeed *= clampf((dist - S(40.f)) / S(160.f), 0.12f, 1.f);
++        }
+ 
+-        float acc = S(cfg.martAccel) * (slideMode ? 3.2f : 1.f);
+-        m.speed += clampf(wantSpeed - m.speed, -acc * 2.5f * dt, acc * dt);
++        float maxTurn = turn * dt;
++        m.ang += clampf(diff, -maxTurn, maxTurn);
++        m.speed += clampf(wantSpeed - m.speed, -accDown * dt, accUp * dt);
+ 
+         V2 v(std::cos(m.ang) * m.speed, std::sin(m.ang) * m.speed);
+         m.knock *= std::exp(-3.2f * dt);
+diff --git a/tests/sim_test.cpp b/tests/sim_test.cpp
+index 89f1860..cb2d2a3 100644
+--- a/tests/sim_test.cpp
++++ b/tests/sim_test.cpp
+@@ -216,6 +216,74 @@ static std::vector<uint8_t> readFile(const char* p) {
+     return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+ }
+ 
++
++static void testSlideNextbot() {
++    std::printf("[6] Slide mode: circles the cursor, winds up, locks on and charges\n");
++    for (int seed = 0; seed < 5; ++seed) {
++        Env e; e.reset(960, 540);
++        e.sim.rng.s ^= (uint32_t)(seed * 2654435761u);
++        e.sim.slideMode = true;
++        // start him a bit away from the (stationary) cursor so he has to come in first
++        e.sim.mart.pos = V2(960.f - 700.f, 540.f - 300.f);
++        const Config& c = e.sim.cfg;
++        const float R = c.slideOrbitRadius;
++        bool sawOrbit = false, sawLock = false, sawCharge = false;
++        float sweep = 0, lastTheta = 0; bool haveTheta = false;
++        float sweepAtLock = -1, minLockSpeed = 1e9f, peakChargeSpeed = 0, maxSpeed = 0;
++        float minD = 1e9f, maxD = 0;  // orbit radius while circling (after settling in)
++        float hitT = -1; bool finite = true;
++        for (int i = 0; i < 120 * 25 && hitT < 0; ++i) {
++            e.step(DT);
++            const Mart& m = e.sim.mart;
++            V2 r = e.sim.bodyCenter() - V2((float)e.cx, (float)e.cy);
++            float d = r.len(), th = std::atan2(r.y, r.x);
++            if (!std::isfinite(m.pos.x) || !std::isfinite(m.pos.y) || !std::isfinite(m.speed)) finite = false;
++            maxSpeed = std::max(maxSpeed, m.speed);
++            auto ph = e.sim.slidePhase;
++            if (ph == Sim::SlidePhase::Orbit) {
++                if (d < R * 1.6f) {
++                    if (haveTheta) sweep += std::fabs(wrapPi(th - lastTheta));
++                    if (sweep > kPi) { sawOrbit = true; minD = std::min(minD, d); maxD = std::max(maxD, d); }
++                }
++            } else if (ph == Sim::SlidePhase::Lock) {
++                if (!sawLock) sweepAtLock = sweep;
++                sawLock = true;
++                minLockSpeed = std::min(minLockSpeed, m.speed);
++            } else if (ph == Sim::SlidePhase::Charge) {
++                sawCharge = true;
++                peakChargeSpeed = std::max(peakChargeSpeed, m.speed);
++            }
++            lastTheta = th; haveTheta = true;
++            if (e.sim.stats.hits >= 1) hitT = e.t;
++        }
++        std::printf("  seed %d: circled %.1f half-turns, orbit radius %.0f-%.0f px, wind-up speed %.0f, charge peak %.0f px/s, hit at %.1fs\n",
++                    seed, sweepAtLock / kPi, minD, maxD, minLockSpeed, peakChargeSpeed, hitT);
++        CHECK(finite, "seed %d: position went non-finite", seed);
++        CHECK(sawOrbit && sawLock && sawCharge, "seed %d: missing phase (orbit %d, lock %d, charge %d)", seed, sawOrbit, sawLock, sawCharge);
++        CHECK(sweepAtLock >= c.slideSweepMin * kPi * 0.8f, "seed %d: locked on after only %.1f half-turns", seed, sweepAtLock / kPi);
++        CHECK(minD > R * 0.45f && maxD < R * 1.9f, "seed %d: orbit radius drifted (%.0f-%.0f vs %.0f)", seed, minD, maxD, R);
++        CHECK(minLockSpeed < c.slideOrbitSpeed * 0.35f, "seed %d: no wind-up braking (min speed %.0f)", seed, minLockSpeed);
++        CHECK(peakChargeSpeed > c.slideOrbitSpeed * 1.15f, "seed %d: charge not faster than circling (%.0f)", seed, peakChargeSpeed);
++        CHECK(maxSpeed <= c.slideChargeSpeed * 1.02f, "seed %d: exceeded top speed (%.0f)", seed, maxSpeed);
++        CHECK(hitT > 0 && hitT < 20.f, "seed %d: never connected with the cursor (t=%.1f)", seed, hitT);
++    }
++}
++
++static void testSlideRecirclesAfterHit() {
++    std::printf("[6b] Slide mode: after a hit he circles again instead of dive-bombing; leaving slide resets\n");
++    Env e; e.reset(960, 540);
++    e.sim.slideMode = true;
++    e.putMartOnCursor();
++    e.sim.slidePhase = Sim::SlidePhase::Charge; e.sim.slideAiReady = true;
++    e.step(DT);
++    CHECK(e.sim.stats.hits == 1, "expected the parked Mart to hit immediately");
++    for (int i = 0; i < 10; ++i) e.step(DT);
++    CHECK(e.sim.slidePhase == Sim::SlidePhase::Orbit, "should be circling after a hit (phase %d)", (int)e.sim.slidePhase);
++    e.sim.slideMode = false;
++    e.step(DT);
++    CHECK(!e.sim.slideAiReady, "leaving slide mode should reset the AI");
++}
++
+ static void dumpFrames(const char* blobPath, const char* outPrefix) {
+     static std::vector<uint8_t> blob = readFile(blobPath);
+     Sprite spr;
+@@ -278,6 +346,8 @@ int main(int argc, char** argv) {
+     testCorner();
+     testGuards();
+     testChaseDoesNotOrbit();
++    testSlideNextbot();
++    testSlideRecirclesAfterHit();
+     if (argc >= 3) { std::printf("[7] frame dump\n"); dumpFrames(argv[1], argv[2]); }
+     std::printf(g_fail ? "\n%d CHECK(S) FAILED\n" : "\nALL CHECKS PASSED\n", g_fail);
+     return g_fail ? 1 : 0;

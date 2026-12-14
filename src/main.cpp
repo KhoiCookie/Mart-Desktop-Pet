@@ -50,8 +50,10 @@ Sprite g_slideSprite;
 Canvas g_canvas;
 Sim g_sim;
 char g_loopPath[MAX_PATH], g_slidePath[MAX_PATH], g_hitPath[MAX_PATH], g_mergePath[MAX_PATH];
-bool g_loopOpen = false, g_slideOpen = false;
-bool g_wasSliding = false;
+// Audio runs on its own thread (see audioThreadProc). The render loop only flips these flags.
+volatile LONG g_audioWanted = 0, g_slideWanted = 0, g_hitFlag = 0, g_mergeFlag = 0;
+volatile LONG g_quitAudio = 0, g_loopVolume = 180;
+HANDLE g_audioThread = nullptr, g_audioEvent = nullptr;
 
 bool loadSprite(int id, Sprite& sprite) {
     HRSRC r = FindResourceA(nullptr, MAKEINTRESOURCEA(id), reinterpret_cast<LPCSTR>(RT_RCDATA));
@@ -129,12 +131,6 @@ bool openLoop(const char* alias, const char* path) {
     return mciSendStringA(cmd, nullptr, 0, nullptr) == 0;
 }
 
-void setLoopVolume(const char* alias, int volume) {
-    char cmd[96];
-    std::snprintf(cmd, sizeof(cmd), "setaudio %s volume to %d", alias, volume);
-    mciSendStringA(cmd, nullptr, 0, nullptr);
-}
-
 bool loadAudioPreference() {
     DWORD enabled = 1, bytes = sizeof(enabled);
     DWORD type = 0;
@@ -153,15 +149,89 @@ void saveAudioPreference(bool enabled) {
     RegCloseKey(key);
 }
 
-void playOnce(const char* alias, const char* path) {
+// Opens a one-shot sound and leaves it paused at the start, ready for "play ... from 0".
+bool openOneShot(const char* alias, const char* path) {
     char cmd[2 * MAX_PATH + 80];
-    std::snprintf(cmd, sizeof(cmd), "close %s", alias);
-    mciSendStringA(cmd, nullptr, 0, nullptr);
     const char* type = std::strstr(path, ".mp3") ? " type mpegvideo" : "";
     std::snprintf(cmd, sizeof(cmd), "open \"%s\"%s alias %s", path, type, alias);
-    if (mciSendStringA(cmd, nullptr, 0, nullptr) != 0) return;
-    std::snprintf(cmd, sizeof(cmd), "play %s", alias);
-    mciSendStringA(cmd, nullptr, 0, nullptr);
+    return mciSendStringA(cmd, nullptr, 0, nullptr) == 0;
+}
+
+void closeAllAudio() {
+    mciSendStringA("close martloop", nullptr, 0, nullptr);
+    mciSendStringA("close martslide", nullptr, 0, nullptr);
+    mciSendStringA("close marthit", nullptr, 0, nullptr);
+    mciSendStringA("close martmerge", nullptr, 0, nullptr);
+}
+
+// Every MCI call lives here. Opening an MP3 through MCI's MPEG decoder is slow, and doing it on
+// the render thread (the old playOnce: close + open + play on every hit) froze the overlay for a
+// moment whenever Mart touched the cursor. Now the one-shots are opened once up front and a hit
+// is just "play from 0" on this thread.
+DWORD WINAPI audioThreadProc(LPVOID) {
+    bool opened = false, loopOpen = false, hitOpen = false, mergeOpen = false, slideOpen = false;
+    LONG curVol = -1;
+    while (!g_quitAudio) {
+        WaitForSingleObject(g_audioEvent, 25);
+        if (g_quitAudio) break;
+
+        const bool wanted = g_audioWanted != 0;
+        if (wanted && !opened) {
+            loopOpen = openLoop("martloop", g_loopPath);
+            hitOpen = openOneShot("marthit", g_hitPath);
+            mergeOpen = openOneShot("martmerge", g_mergePath);
+            opened = true;
+            curVol = -1;
+        } else if (!wanted && opened) {
+            closeAllAudio();
+            opened = loopOpen = hitOpen = mergeOpen = slideOpen = false;
+        }
+        if (!opened) {  // audio is off: swallow any queued one-shots
+            InterlockedExchange(&g_hitFlag, 0);
+            InterlockedExchange(&g_mergeFlag, 0);
+            continue;
+        }
+
+        const bool slideWanted = g_slideWanted != 0;
+        if (slideWanted && !slideOpen) {
+            slideOpen = openLoop("martslide", g_slidePath);
+        } else if (!slideWanted && slideOpen) {
+            mciSendStringA("close martslide", nullptr, 0, nullptr);
+            slideOpen = false;
+        }
+
+        const LONG vol = g_loopVolume;
+        if (loopOpen && vol != curVol) {
+            char cmd[96];
+            std::snprintf(cmd, sizeof(cmd), "setaudio martloop volume to %ld", (long)vol);
+            mciSendStringA(cmd, nullptr, 0, nullptr);
+            curVol = vol;
+        }
+
+        if (InterlockedExchange(&g_hitFlag, 0) && hitOpen)
+            mciSendStringA("play marthit from 0", nullptr, 0, nullptr);
+        if (InterlockedExchange(&g_mergeFlag, 0) && mergeOpen)
+            mciSendStringA("play martmerge from 0", nullptr, 0, nullptr);
+    }
+    closeAllAudio();
+    return 0;
+}
+
+void startAudio() {
+    g_audioWanted = g_audioEnabled ? 1 : 0;
+    g_slideWanted = g_sim.slideMode ? 1 : 0;
+    g_audioEvent = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    if (g_audioEvent) g_audioThread = CreateThread(nullptr, 0, audioThreadProc, nullptr, 0, nullptr);
+}
+
+void stopAudio() {
+    if (!g_audioThread) return;
+    InterlockedExchange(&g_quitAudio, 1);
+    SetEvent(g_audioEvent);
+    WaitForSingleObject(g_audioThread, 2000);
+    CloseHandle(g_audioThread);
+    CloseHandle(g_audioEvent);
+    g_audioThread = g_audioEvent = nullptr;
 }
 
 void updateAudio(bool hit, bool merged, V2 cursor) {
@@ -169,36 +239,20 @@ void updateAudio(bool hit, bool merged, V2 cursor) {
     float dist = (cursor - g_sim.bodyCenter()).len();
     float reach = g_sim.drawH() * 3.2f;
     float proximity = clampf(1.f - dist / reach, 0.f, 1.f);
-    if (g_loopOpen) setLoopVolume("martloop", (int)(180 + proximity * 620));
-    if (g_slideOpen) setLoopVolume("martslide", 800);
-    if (hit) playOnce("marthit", g_hitPath);
-    if (merged) playOnce("martmerge", g_mergePath);
-    if (g_sim.slideMode != g_wasSliding) {
-        if (g_sim.slideMode) {
-            g_slideOpen = openLoop("martslide", g_slidePath);
-        } else if (g_slideOpen) {
-            mciSendStringA("close martslide", nullptr, 0, nullptr);
-            g_slideOpen = false;
-        }
-        g_wasSliding = g_sim.slideMode;
-    }
+    InterlockedExchange(&g_loopVolume, (LONG)(180 + proximity * 620));
+    InterlockedExchange(&g_slideWanted, g_sim.slideMode ? 1 : 0);
+    if (hit) InterlockedExchange(&g_hitFlag, 1);
+    if (merged) InterlockedExchange(&g_mergeFlag, 1);
+    if ((hit || merged) && g_audioEvent) SetEvent(g_audioEvent);  // wake the worker now
 }
 
 void setAudioEnabled(bool enabled) {
     if (g_audioEnabled == enabled) return;
     g_audioEnabled = enabled;
     saveAudioPreference(enabled);
-    if (!enabled) {
-        mciSendStringA("close martloop", nullptr, 0, nullptr);
-        mciSendStringA("close martslide", nullptr, 0, nullptr);
-        mciSendStringA("close marthit", nullptr, 0, nullptr);
-        mciSendStringA("close martmerge", nullptr, 0, nullptr);
-        g_loopOpen = g_slideOpen = false;
-    } else {
-        g_loopOpen = openLoop("martloop", g_loopPath);
-        g_slideOpen = g_sim.slideMode && openLoop("martslide", g_slidePath);
-    }
-    g_wasSliding = g_sim.slideMode;
+    InterlockedExchange(&g_slideWanted, g_sim.slideMode ? 1 : 0);
+    InterlockedExchange(&g_audioWanted, enabled ? 1 : 0);
+    if (g_audioEvent) SetEvent(g_audioEvent);
 }
 
 void destroySurface() {
@@ -442,7 +496,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
     GetCursorPos(&cp);
     float scale = clampf((float)GetSystemMetrics(SM_CYSCREEN) / 1080.f, 0.6f, 3.f);
     g_sim.init(scale, monitorRectAt(cp), cp.x, cp.y, (float)g_sprite.w / (float)g_sprite.h);
-    if (g_audioEnabled) g_loopOpen = openLoop("martloop", g_loopPath);
+    startAudio();
 
     double prev = nowSeconds(), lastTopmost = prev;
     bool firstFrame = true;
@@ -521,10 +575,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int) {
     UnregisterHotKey(g_hwnd, HOTKEY_QUIT);
     UnregisterHotKey(g_hwnd, HOTKEY_ADD_MART);
     UnregisterHotKey(g_hwnd, HOTKEY_SLIDE);
-    mciSendStringA("close martloop", nullptr, 0, nullptr);
-    mciSendStringA("close martslide", nullptr, 0, nullptr);
-    mciSendStringA("close marthit", nullptr, 0, nullptr);
-    mciSendStringA("close martmerge", nullptr, 0, nullptr);
+    stopAudio();
     DestroyWindow(g_hwnd);
     destroySurface();
     if (g_icon) DestroyIcon(g_icon);

@@ -23,6 +23,10 @@ Double-click `Mart.exe`. No installer, no DLLs.
 * **Ctrl+Alt+Q** quits from anywhere
 * Mart won't hit while you're holding a mouse button (so he can't fling a window you're dragging)
 
+## Slide mode
+
+**Ctrl+Alt+Shift+M** toggles Mart Slide. In slide mode Mart acts like a nextbot: he circles your cursor, stops for a beat to wind up, then locks on and charges. After a hit he circles again, and he won't lock on while the cursor is still flying around (wiggle it back under control first).
+
 ## Tuning
 Everything is in `Config` at the top of `src/mart_sim.h`:
 launchSpeed, martMaxSpeed, martTurnRate, hitCooldown, brakePerWiggle, wiggleMinSpeed, ...

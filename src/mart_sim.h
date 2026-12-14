@@ -66,6 +66,22 @@ struct Config {
     float brakePerWiggle = 0.62f;   // speed multiplier for every direction reversal
     float wiggleMinSpeed = 160.f;   // px/s of mouse motion that counts as a deliberate stroke
 
+    // Slide mode ("nextbot"): Mart circles the cursor, winds up, then locks on and charges.
+    // He steers his velocity directly: fast turning, strong acceleration and hard braking.
+    float slideOrbitSpeed  = 520.f;   // px/s while circling
+    float slideChargeSpeed = 800.f;   // px/s once locked on
+    float slideOrbitRadius = 230.f;   // px, distance he tries to keep while circling
+    float slideOrbitTurn   = 5.5f;    // rad/s steering while circling
+    float slideChargeTurn  = 7.5f;    // rad/s steering while locked on / charging
+    float slideAccel       = 1000.f;  // px/s^2
+    float slideChargeAccel = 2800.f;  // px/s^2 during the lunge, so he reaches full speed in a short dash
+    float slideBrake       = 2200.f;  // px/s^2 (wind-up stop, slowing down)
+    float slideLockTime    = 0.40f;   // s of wind-up before the charge
+    float slideOrbitMinT   = 0.9f;    // s, minimum time spent circling before a lock-on
+    float slideChargeMaxT  = 1.6f;    // s, give up a charge that misses and circle again
+    float slideSweepMin    = 1.5f;    // half-turns around the cursor needed before locking on...
+    float slideSweepMax    = 3.0f;    // ...picked at random in this range each time
+
     float S(float v) const { return v * scale; }
 };
 
@@ -180,6 +196,13 @@ public:
     std::vector<V2> slideTrail;
     float slideTrailT = 0;
 
+    enum class SlidePhase : uint8_t { Orbit, Lock, Charge };
+    SlidePhase slidePhase = SlidePhase::Orbit;
+    bool slideAiReady = false;      // false until slide mode starts a fresh orbit
+    float slidePhaseT = 0;          // time in the current phase
+    float slideDir = 1.f;           // +1 / -1: which way he circles
+    float slideSweep = 0, slideSweepNeed = 0, slideLastTheta = 0;  // radians swept around the cursor
+
     static constexpr size_t kMaxParts = 3500;
 
     void init(float scale, Rect startMonitor, int cx, int cy, float spriteAspect) {
@@ -269,24 +292,111 @@ public:
     }
 
     // ---- Mart ------------------------------------------------------------
+    void beginOrbit(V2 bc, V2 target) {
+        slidePhase = SlidePhase::Orbit;
+        slidePhaseT = 0;
+        slideSweep = 0;
+        slideDir = rng.f() < 0.5f ? -1.f : 1.f;
+        slideSweepNeed = rng.range(cfg.slideSweepMin, cfg.slideSweepMax) * kPi;
+        V2 r = bc - target;
+        slideLastTheta = std::atan2(r.y, r.x);
+    }
+
+    // Slide-mode brain. Fills in how Mart wants to steer this frame.
+    //   Orbit : circle the cursor at ~slideOrbitRadius until he has swept enough of a circle
+    //   Lock  : brake, face the cursor and wind up (a short, readable telegraph)
+    //   Charge: home in on the cursor at full speed until he hits (or misses and re-circles)
+    void slideAI(float dt, V2 target, bool canHit, float& want, float& turn, float& wantSpeed,
+                 float& accUp, float& accDown) {
+        Mart& m = mart;
+        V2 bc = bodyCenter();
+        if (!slideAiReady) { beginOrbit(bc, target); slideAiReady = true; }
+        slidePhaseT += dt;
+        // No lock-on while the cursor is flying around as a bullet: he can't catch it anyway,
+        // so he keeps circling/tailing it until the user has wiggled it back under control.
+        canHit = canHit && !bullet.active;
+
+        V2 r = bc - target;
+        float d = r.len();
+        float R = S(cfg.slideOrbitRadius);
+        V2 radial = d > 1e-3f ? r * (1.f / d) : V2(std::cos(m.ang), std::sin(m.ang));  // away from cursor
+        V2 toCursor = radial * -1.f;
+
+        accUp = S(cfg.slideAccel);
+        accDown = S(cfg.slideBrake);
+
+        switch (slidePhase) {
+        case SlidePhase::Orbit: {
+            // count how much of a circle he has actually gone around (only while close enough to count)
+            float theta = std::atan2(r.y, r.x);
+            if (d < R * 1.6f) slideSweep += std::fabs(wrapPi(theta - slideLastTheta));
+            slideLastTheta = theta;
+
+            V2 desired;
+            if (d > R * 1.8f) {
+                desired = toCursor;  // too far away to circle: close the gap first
+            } else {
+                V2 tang(-radial.y * slideDir, radial.x * slideDir);
+                float err = clampf((R - d) / R, -1.f, 1.f);  // >0 means he is too close
+                desired = (tang + radial * (err * 1.6f)).norm();
+            }
+            want = std::atan2(desired.y, desired.x);
+            turn = cfg.slideOrbitTurn;
+            wantSpeed = S(cfg.slideOrbitSpeed);
+            if (canHit && slidePhaseT >= cfg.slideOrbitMinT && slideSweep >= slideSweepNeed) {
+                slidePhase = SlidePhase::Lock;
+                slidePhaseT = 0;
+                m.sqv -= 5.f;  // little crouch: the wind-up
+            }
+            break;
+        }
+        case SlidePhase::Lock:
+            want = d > 1e-3f ? std::atan2(toCursor.y, toCursor.x) : m.ang;
+            turn = cfg.slideChargeTurn;
+            wantSpeed = S(30.f);
+            if (!canHit) beginOrbit(bc, target);
+            else if (slidePhaseT >= cfg.slideLockTime) {
+                slidePhase = SlidePhase::Charge;
+                slidePhaseT = 0;
+                m.sqv += 7.f;  // lunge
+            }
+            break;
+        case SlidePhase::Charge:
+            want = d > 1e-3f ? std::atan2(toCursor.y, toCursor.x) : m.ang;
+            turn = cfg.slideChargeTurn;
+            wantSpeed = S(cfg.slideChargeSpeed);
+            accUp = S(cfg.slideChargeAccel);
+            // hit (cooldown starts), button held, or he missed: back to circling
+            if (!canHit || slidePhaseT >= cfg.slideChargeMaxT) beginOrbit(bc, target);
+            break;
+        }
+    }
+
     void stepMart(float dt, V2 target, bool canHit) {
         Mart& m = mart;
         V2 to = target - bodyCenter();
         float dist = to.len();
         float want = dist > 1e-3f ? std::atan2(to.y, to.x) : m.ang;
         float diff = wrapPi(want - m.ang);
-        float maxTurn = cfg.martTurnRate * (slideMode ? 0.24f : 1.f) * dt;
+        float turn = cfg.martTurnRate;
+        float wantSpeed = S(cfg.martMaxSpeed);
+        float accUp = S(cfg.martAccel), accDown = accUp * 2.5f;
+
+        if (slideMode) {
+            slideAI(dt, target, canHit, want, turn, wantSpeed, accUp, accDown);
+            diff = wrapPi(want - m.ang);
+        } else {
+            slideAiReady = false;  // next slide session starts with a fresh orbit
+            // Slow down when he has to turn sharply close to the target, otherwise a
+            // turn-rate-limited chaser can orbit its target forever.
+            if (dist < S(240.f)) wantSpeed *= 0.3f + 0.7f * std::max(0.f, std::cos(diff));
+            // When he can't hit (cooldown / you're holding a button) he just hovers near you.
+            if (!canHit) wantSpeed *= clampf((dist - S(40.f)) / S(160.f), 0.12f, 1.f);
+        }
+
+        float maxTurn = turn * dt;
         m.ang += clampf(diff, -maxTurn, maxTurn);
-
-        float wantSpeed = S(cfg.martMaxSpeed) * (slideMode ? 4.2f : 1.f);
-        // Slow down when he has to turn sharply close to the target, otherwise a
-        // turn-rate-limited chaser can orbit its target forever.
-        if (!slideMode && dist < S(240.f)) wantSpeed *= 0.3f + 0.7f * std::max(0.f, std::cos(diff));
-        // When he can't hit (cooldown / you're holding a button) he just hovers near you.
-        if (!canHit && !slideMode) wantSpeed *= clampf((dist - S(40.f)) / S(160.f), 0.12f, 1.f);
-
-        float acc = S(cfg.martAccel) * (slideMode ? 3.2f : 1.f);
-        m.speed += clampf(wantSpeed - m.speed, -acc * 2.5f * dt, acc * dt);
+        m.speed += clampf(wantSpeed - m.speed, -accDown * dt, accUp * dt);
 
         V2 v(std::cos(m.ang) * m.speed, std::sin(m.ang) * m.speed);
         m.knock *= std::exp(-3.2f * dt);
