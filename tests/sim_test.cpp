@@ -216,6 +216,74 @@ static std::vector<uint8_t> readFile(const char* p) {
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
+
+static void testSlideNextbot() {
+    std::printf("[6] Slide mode: circles the cursor, winds up, locks on and charges\n");
+    for (int seed = 0; seed < 5; ++seed) {
+        Env e; e.reset(960, 540);
+        e.sim.rng.s ^= (uint32_t)(seed * 2654435761u);
+        e.sim.slideMode = true;
+        // start him a bit away from the (stationary) cursor so he has to come in first
+        e.sim.mart.pos = V2(960.f - 700.f, 540.f - 300.f);
+        const Config& c = e.sim.cfg;
+        const float R = c.slideOrbitRadius;
+        bool sawOrbit = false, sawLock = false, sawCharge = false;
+        float sweep = 0, lastTheta = 0; bool haveTheta = false;
+        float sweepAtLock = -1, minLockSpeed = 1e9f, peakChargeSpeed = 0, maxSpeed = 0;
+        float minD = 1e9f, maxD = 0;  // orbit radius while circling (after settling in)
+        float hitT = -1; bool finite = true;
+        for (int i = 0; i < 120 * 25 && hitT < 0; ++i) {
+            e.step(DT);
+            const Mart& m = e.sim.mart;
+            V2 r = e.sim.bodyCenter() - V2((float)e.cx, (float)e.cy);
+            float d = r.len(), th = std::atan2(r.y, r.x);
+            if (!std::isfinite(m.pos.x) || !std::isfinite(m.pos.y) || !std::isfinite(m.speed)) finite = false;
+            maxSpeed = std::max(maxSpeed, m.speed);
+            auto ph = e.sim.slidePhase;
+            if (ph == Sim::SlidePhase::Orbit) {
+                if (d < R * 1.6f) {
+                    if (haveTheta) sweep += std::fabs(wrapPi(th - lastTheta));
+                    if (sweep > kPi) { sawOrbit = true; minD = std::min(minD, d); maxD = std::max(maxD, d); }
+                }
+            } else if (ph == Sim::SlidePhase::Lock) {
+                if (!sawLock) sweepAtLock = sweep;
+                sawLock = true;
+                minLockSpeed = std::min(minLockSpeed, m.speed);
+            } else if (ph == Sim::SlidePhase::Charge) {
+                sawCharge = true;
+                peakChargeSpeed = std::max(peakChargeSpeed, m.speed);
+            }
+            lastTheta = th; haveTheta = true;
+            if (e.sim.stats.hits >= 1) hitT = e.t;
+        }
+        std::printf("  seed %d: circled %.1f half-turns, orbit radius %.0f-%.0f px, wind-up speed %.0f, charge peak %.0f px/s, hit at %.1fs\n",
+                    seed, sweepAtLock / kPi, minD, maxD, minLockSpeed, peakChargeSpeed, hitT);
+        CHECK(finite, "seed %d: position went non-finite", seed);
+        CHECK(sawOrbit && sawLock && sawCharge, "seed %d: missing phase (orbit %d, lock %d, charge %d)", seed, sawOrbit, sawLock, sawCharge);
+        CHECK(sweepAtLock >= c.slideSweepMin * kPi * 0.8f, "seed %d: locked on after only %.1f half-turns", seed, sweepAtLock / kPi);
+        CHECK(minD > R * 0.45f && maxD < R * 1.9f, "seed %d: orbit radius drifted (%.0f-%.0f vs %.0f)", seed, minD, maxD, R);
+        CHECK(minLockSpeed < c.slideOrbitSpeed * 0.35f, "seed %d: no wind-up braking (min speed %.0f)", seed, minLockSpeed);
+        CHECK(peakChargeSpeed > c.slideOrbitSpeed * 1.15f, "seed %d: charge not faster than circling (%.0f)", seed, peakChargeSpeed);
+        CHECK(maxSpeed <= c.slideChargeSpeed * 1.02f, "seed %d: exceeded top speed (%.0f)", seed, maxSpeed);
+        CHECK(hitT > 0 && hitT < 20.f, "seed %d: never connected with the cursor (t=%.1f)", seed, hitT);
+    }
+}
+
+static void testSlideRecirclesAfterHit() {
+    std::printf("[6b] Slide mode: after a hit he circles again instead of dive-bombing; leaving slide resets\n");
+    Env e; e.reset(960, 540);
+    e.sim.slideMode = true;
+    e.putMartOnCursor();
+    e.sim.slidePhase = Sim::SlidePhase::Charge; e.sim.slideAiReady = true;
+    e.step(DT);
+    CHECK(e.sim.stats.hits == 1, "expected the parked Mart to hit immediately");
+    for (int i = 0; i < 10; ++i) e.step(DT);
+    CHECK(e.sim.slidePhase == Sim::SlidePhase::Orbit, "should be circling after a hit (phase %d)", (int)e.sim.slidePhase);
+    e.sim.slideMode = false;
+    e.step(DT);
+    CHECK(!e.sim.slideAiReady, "leaving slide mode should reset the AI");
+}
+
 static void dumpFrames(const char* blobPath, const char* outPrefix) {
     static std::vector<uint8_t> blob = readFile(blobPath);
     Sprite spr;
@@ -278,6 +346,8 @@ int main(int argc, char** argv) {
     testCorner();
     testGuards();
     testChaseDoesNotOrbit();
+    testSlideNextbot();
+    testSlideRecirclesAfterHit();
     if (argc >= 3) { std::printf("[7] frame dump\n"); dumpFrames(argv[1], argv[2]); }
     std::printf(g_fail ? "\n%d CHECK(S) FAILED\n" : "\nALL CHECKS PASSED\n", g_fail);
     return g_fail ? 1 : 0;
