@@ -141,6 +141,18 @@ struct Particle {
     uint8_t r = 255, g = 255, b = 255;
 };
 
+enum class SlidePhase : uint8_t { Orbit, Lock, Charge };
+
+// Slide-mode brain state. Every Mart has its own, so several Marts each circle, lock on and charge.
+struct SlideAI {
+    SlidePhase phase = SlidePhase::Orbit;
+    bool ready = false;             // false until slide mode starts a fresh orbit
+    float phaseT = 0;               // time in the current phase
+    float dir = 1.f;                // +1 / -1: which way he circles
+    float radiusK = 1.f;            // per-Mart orbit radius variation so a crowd doesn't share one ring
+    float sweep = 0, sweepNeed = 0, lastTheta = 0;  // radians swept around the cursor
+};
+
 struct Mart {
     V2 pos;                 // sprite centre (screen px)
     V2 knock;               // recoil velocity, decays quickly
@@ -152,6 +164,10 @@ struct Mart {
     float animT = 0;
     float size = 1.f;
     float mergeT = -1.f;
+    bool canHit = false;    // set every frame by Sim::update: may this Mart hit the cursor right now?
+    SlideAI slide;
+    V2 trail[9];            // recent positions, drawn as slide-mode afterimages
+    int trailN = 0;
 };
 
 struct Bullet {
@@ -193,15 +209,7 @@ public:
     float time = 0;
     V2 prevCursor;
     bool slideMode = false;
-    std::vector<V2> slideTrail;
     float slideTrailT = 0;
-
-    enum class SlidePhase : uint8_t { Orbit, Lock, Charge };
-    SlidePhase slidePhase = SlidePhase::Orbit;
-    bool slideAiReady = false;      // false until slide mode starts a fresh orbit
-    float slidePhaseT = 0;          // time in the current phase
-    float slideDir = 1.f;           // +1 / -1: which way he circles
-    float slideSweep = 0, slideSweepNeed = 0, slideLastTheta = 0;  // radians swept around the cursor
 
     static constexpr size_t kMaxParts = 3500;
 
@@ -239,10 +247,16 @@ public:
         if (bullet.active) { stepBullet(dt, in, out); stepped = true; }
 
         V2 cursor = bullet.active ? bullet.pos : V2((float)in.cx, (float)in.cy);
-        bool canHit = in.hitsEnabled && mart.cooldown <= 0 && !in.buttonDown;
+        const bool hitsOk = in.hitsEnabled && !in.buttonDown;
 
-        stepMart(dt, cursor, canHit);
+        mart.canHit = hitsOk && mart.cooldown <= 0;
+        stepMart(mart, dt, cursor, mart.canHit);
         for (Mart& m : extraMarts) {
+            m.canHit = slideMode && hitsOk && m.cooldown <= 0;  // extra Marts only hit while sliding
+            if (slideMode) {
+                stepMart(m, dt, cursor, m.canHit);  // same slide brain as the main Mart
+                continue;
+            }
             V2 to = cursor - bodyCenter(m);
             float want = std::atan2(to.y, to.x), diff = wrapPi(want - m.ang);
             m.ang += clampf(diff, -cfg.martTurnRate * dt, cfg.martTurnRate * dt);
@@ -250,17 +264,25 @@ public:
             m.knock *= std::exp(-3.2f * dt);
             m.pos += (V2(std::cos(m.ang), std::sin(m.ang)) * m.speed + m.knock) * dt;
             m.animT += dt;
+            m.cooldown = std::max(0.f, m.cooldown - dt);
             if (m.mergeT >= 0.f) m.mergeT += dt;
         }
-        size_t martCountBeforeMerge = extraMarts.size();
-        mergeTouchingMarts();
-        out.merged = extraMarts.size() < martCountBeforeMerge;
-
-        if (canHit && ellipseHit(prevCursor, cursor)) {
-            launch(cursor, in);
-            out.cursorHit = true;
-            if (!stepped) stepBullet(dt, in, out);
+        // Marts only merge when they are NOT sliding: a sliding Mart is a nextbot, not a blob.
+        if (!slideMode) {
+            size_t martCountBeforeMerge = extraMarts.size();
+            mergeTouchingMarts();
+            out.merged = extraMarts.size() < martCountBeforeMerge;
         }
+
+        auto tryHit = [&](Mart& m) {
+            if (!m.canHit || !ellipseHit(m, prevCursor, cursor)) return false;
+            launch(m, cursor, in);
+            out.cursorHit = true;
+            if (!stepped) { stepBullet(dt, in, out); stepped = true; }
+            return true;
+        };
+        if (!tryHit(mart) && slideMode)
+            for (Mart& m : extraMarts) if (tryHit(m)) break;
         prevCursor = cursor;
 
         updateParticles(dt);
@@ -268,10 +290,18 @@ public:
             slideTrailT += dt;
             if (slideTrailT >= 0.045f) {
                 slideTrailT = 0;
-                slideTrail.push_back(mart.pos);
-                if (slideTrail.size() > 9) slideTrail.erase(slideTrail.begin());
+                auto push = [](Mart& m) {
+                    if (m.trailN == 9) { for (int i = 1; i < 9; ++i) m.trail[i - 1] = m.trail[i]; m.trailN = 8; }
+                    m.trail[m.trailN++] = m.pos;
+                };
+                push(mart);
+                for (Mart& m : extraMarts) push(m);
             }
-        } else { slideTrail.clear(); slideTrailT = 0; }
+        } else {
+            slideTrailT = 0;
+            mart.trailN = 0;
+            for (Mart& m : extraMarts) m.trailN = 0;
+        }
     }
 
     void mergeTouchingMarts() {
@@ -292,60 +322,62 @@ public:
     }
 
     // ---- Mart ------------------------------------------------------------
-    void beginOrbit(V2 bc, V2 target) {
-        slidePhase = SlidePhase::Orbit;
-        slidePhaseT = 0;
-        slideSweep = 0;
-        slideDir = rng.f() < 0.5f ? -1.f : 1.f;
-        slideSweepNeed = rng.range(cfg.slideSweepMin, cfg.slideSweepMax) * kPi;
+    void beginOrbit(Mart& m, V2 bc, V2 target) {
+        SlideAI& a = m.slide;
+        a.phase = SlidePhase::Orbit;
+        a.phaseT = 0;
+        a.sweep = 0;
+        a.dir = rng.f() < 0.5f ? -1.f : 1.f;
+        a.radiusK = rng.range(0.85f, 1.2f);
+        a.sweepNeed = rng.range(cfg.slideSweepMin, cfg.slideSweepMax) * kPi;
         V2 r = bc - target;
-        slideLastTheta = std::atan2(r.y, r.x);
+        a.lastTheta = std::atan2(r.y, r.x);
     }
 
-    // Slide-mode brain. Fills in how Mart wants to steer this frame.
+    // Slide-mode brain. Fills in how this Mart wants to steer this frame.
     //   Orbit : circle the cursor at ~slideOrbitRadius until he has swept enough of a circle
     //   Lock  : brake, face the cursor and wind up (a short, readable telegraph)
     //   Charge: home in on the cursor at full speed until he hits (or misses and re-circles)
-    void slideAI(float dt, V2 target, bool canHit, float& want, float& turn, float& wantSpeed,
+    void slideAI(Mart& m, float dt, V2 target, bool canHit, float& want, float& turn, float& wantSpeed,
                  float& accUp, float& accDown) {
-        Mart& m = mart;
-        V2 bc = bodyCenter();
-        if (!slideAiReady) { beginOrbit(bc, target); slideAiReady = true; }
-        slidePhaseT += dt;
+        SlideAI& ai = m.slide;
+        V2 bc = bodyCenter(m);
+        if (!ai.ready) { beginOrbit(m, bc, target); ai.ready = true; }
+        ai.phaseT += dt;
         // No lock-on while the cursor is flying around as a bullet: he can't catch it anyway,
         // so he keeps circling/tailing it until the user has wiggled it back under control.
         canHit = canHit && !bullet.active;
 
         V2 r = bc - target;
         float d = r.len();
-        float R = S(cfg.slideOrbitRadius);
+        float R = S(cfg.slideOrbitRadius) * ai.radiusK;
         V2 radial = d > 1e-3f ? r * (1.f / d) : V2(std::cos(m.ang), std::sin(m.ang));  // away from cursor
         V2 toCursor = radial * -1.f;
 
         accUp = S(cfg.slideAccel);
         accDown = S(cfg.slideBrake);
 
-        switch (slidePhase) {
+        switch (ai.phase) {
         case SlidePhase::Orbit: {
             // count how much of a circle he has actually gone around (only while close enough to count)
             float theta = std::atan2(r.y, r.x);
-            if (d < R * 1.6f) slideSweep += std::fabs(wrapPi(theta - slideLastTheta));
-            slideLastTheta = theta;
+            if (d < R * 1.6f) ai.sweep += std::fabs(wrapPi(theta - ai.lastTheta));
+            ai.lastTheta = theta;
 
             V2 desired;
             if (d > R * 1.8f) {
                 desired = toCursor;  // too far away to circle: close the gap first
             } else {
-                V2 tang(-radial.y * slideDir, radial.x * slideDir);
+                V2 tang(-radial.y * ai.dir, radial.x * ai.dir);
                 float err = clampf((R - d) / R, -1.f, 1.f);  // >0 means he is too close
                 desired = (tang + radial * (err * 1.6f)).norm();
             }
             want = std::atan2(desired.y, desired.x);
             turn = cfg.slideOrbitTurn;
             wantSpeed = S(cfg.slideOrbitSpeed);
-            if (canHit && slidePhaseT >= cfg.slideOrbitMinT && slideSweep >= slideSweepNeed) {
-                slidePhase = SlidePhase::Lock;
-                slidePhaseT = 0;
+            if (canHit && ai.phaseT >= cfg.slideOrbitMinT && ai.sweep >= ai.sweepNeed) {
+                ai.phase = SlidePhase::Lock;
+                ai.phaseT = 0;
                 m.sqv -= 5.f;  // little crouch: the wind-up
             }
             break;
@@ -354,10 +386,10 @@ public:
             want = d > 1e-3f ? std::atan2(toCursor.y, toCursor.x) : m.ang;
             turn = cfg.slideChargeTurn;
             wantSpeed = S(30.f);
-            if (!canHit) beginOrbit(bc, target);
-            else if (slidePhaseT >= cfg.slideLockTime) {
-                slidePhase = SlidePhase::Charge;
-                slidePhaseT = 0;
+            if (!canHit) beginOrbit(m, bc, target);
+            else if (ai.phaseT >= cfg.slideLockTime) {
+                ai.phase = SlidePhase::Charge;
+                ai.phaseT = 0;
                 m.sqv += 7.f;  // lunge
             }
             break;
@@ -367,14 +399,13 @@ public:
             wantSpeed = S(cfg.slideChargeSpeed);
             accUp = S(cfg.slideChargeAccel);
             // hit (cooldown starts), button held, or he missed: back to circling
-            if (!canHit || slidePhaseT >= cfg.slideChargeMaxT) beginOrbit(bc, target);
+            if (!canHit || ai.phaseT >= cfg.slideChargeMaxT) beginOrbit(m, bc, target);
             break;
         }
     }
 
-    void stepMart(float dt, V2 target, bool canHit) {
-        Mart& m = mart;
-        V2 to = target - bodyCenter();
+    void stepMart(Mart& m, float dt, V2 target, bool canHit) {
+        V2 to = target - bodyCenter(m);
         float dist = to.len();
         float want = dist > 1e-3f ? std::atan2(to.y, to.x) : m.ang;
         float diff = wrapPi(want - m.ang);
@@ -383,10 +414,10 @@ public:
         float accUp = S(cfg.martAccel), accDown = accUp * 2.5f;
 
         if (slideMode) {
-            slideAI(dt, target, canHit, want, turn, wantSpeed, accUp, accDown);
+            slideAI(m, dt, target, canHit, want, turn, wantSpeed, accUp, accDown);
             diff = wrapPi(want - m.ang);
         } else {
-            slideAiReady = false;  // next slide session starts with a fresh orbit
+            m.slide.ready = false;  // next slide session starts with a fresh orbit
             // Slow down when he has to turn sharply close to the target, otherwise a
             // turn-rate-limited chaser can orbit its target forever.
             if (dist < S(240.f)) wantSpeed *= 0.3f + 0.7f * std::max(0.f, std::cos(diff));
@@ -416,9 +447,10 @@ public:
     }
 
     // Is the cursor segment a->b inside Mart's body ellipse?
-    bool ellipseHit(V2 a, V2 b) const {
-        V2 c = bodyCenter();
-        float rx = 0.37f * drawW(mart), ry = 0.30f * drawH(mart);
+    bool ellipseHit(V2 a, V2 b) const { return ellipseHit(mart, a, b); }
+    bool ellipseHit(const Mart& m, V2 a, V2 b) const {
+        V2 c = bodyCenter(m);
+        float rx = 0.37f * drawW(m), ry = 0.30f * drawH(m);
         float len = (b - a).len();
         int steps = std::max(1, (int)std::ceil(len / S(6.f)));
         for (int i = 0; i <= steps; ++i) {
@@ -430,9 +462,9 @@ public:
     }
 
     // ---- cursor bullet ---------------------------------------------------
-    void launch(V2 cursor, const Input& in) {
-        V2 n = (cursor - bodyCenter()).norm();
-        if (n.len() < 0.5f) n = V2(std::cos(mart.ang), std::sin(mart.ang));
+    void launch(Mart& m, V2 cursor, const Input& in) {
+        V2 n = (cursor - bodyCenter(m)).norm();
+        if (n.len() < 0.5f) n = V2(std::cos(m.ang), std::sin(m.ang));
         float j = rng.range(-cfg.launchJitter, cfg.launchJitter);
         float c = std::cos(j), s = std::sin(j);
         n = V2(n.x * c - n.y * s, n.x * s + n.y * c);
@@ -448,9 +480,9 @@ public:
         bullet.pos = cursor;
         bullet.vel = n * S(cfg.launchSpeed);
 
-        mart.knock += n * (-S(cfg.martRecoil));
-        mart.sqv += 6.f;
-        mart.cooldown = cfg.hitCooldown;
+        m.knock += n * (-S(cfg.martRecoil));
+        m.sqv += 6.f;
+        m.cooldown = cfg.hitCooldown;
         ++stats.hits;
         spawnGoo(cursor, n);
     }

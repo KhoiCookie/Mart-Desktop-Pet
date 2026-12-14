@@ -4,8 +4,6 @@
 2 RCDATA "assets/merge_frames.bin"
 3 RCDATA "assets/slide_frames.bin"
 1 ICON "mart_icon.ico"
-// Audio is embedded as well and extracted to %TEMP% at launch (MCI needs a real file).
-10 RCDATA "assets/MartLoop.mp3"
-11 RCDATA "assets/MartKill.mp3"
-12 RCDATA "assets/Mart_Merge.mp3"
-13 RCDATA "assets/Mart_Slide_Loop.mp3"
+// Sound: 44.1 kHz stereo PCM for every clip (built by tools/make_audio.py). Mart mixes it itself, so the
+// tray menu can send it to any output device.
+20 RCDATA "assets/audio.bin"

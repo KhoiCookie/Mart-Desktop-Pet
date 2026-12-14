@@ -239,17 +239,17 @@ static void testSlideNextbot() {
             float d = r.len(), th = std::atan2(r.y, r.x);
             if (!std::isfinite(m.pos.x) || !std::isfinite(m.pos.y) || !std::isfinite(m.speed)) finite = false;
             maxSpeed = std::max(maxSpeed, m.speed);
-            auto ph = e.sim.slidePhase;
-            if (ph == Sim::SlidePhase::Orbit) {
+            auto ph = e.sim.mart.slide.phase;
+            if (ph == SlidePhase::Orbit) {
                 if (d < R * 1.6f) {
                     if (haveTheta) sweep += std::fabs(wrapPi(th - lastTheta));
                     if (sweep > kPi) { sawOrbit = true; minD = std::min(minD, d); maxD = std::max(maxD, d); }
                 }
-            } else if (ph == Sim::SlidePhase::Lock) {
+            } else if (ph == SlidePhase::Lock) {
                 if (!sawLock) sweepAtLock = sweep;
                 sawLock = true;
                 minLockSpeed = std::min(minLockSpeed, m.speed);
-            } else if (ph == Sim::SlidePhase::Charge) {
+            } else if (ph == SlidePhase::Charge) {
                 sawCharge = true;
                 peakChargeSpeed = std::max(peakChargeSpeed, m.speed);
             }
@@ -261,7 +261,7 @@ static void testSlideNextbot() {
         CHECK(finite, "seed %d: position went non-finite", seed);
         CHECK(sawOrbit && sawLock && sawCharge, "seed %d: missing phase (orbit %d, lock %d, charge %d)", seed, sawOrbit, sawLock, sawCharge);
         CHECK(sweepAtLock >= c.slideSweepMin * kPi * 0.8f, "seed %d: locked on after only %.1f half-turns", seed, sweepAtLock / kPi);
-        CHECK(minD > R * 0.45f && maxD < R * 1.9f, "seed %d: orbit radius drifted (%.0f-%.0f vs %.0f)", seed, minD, maxD, R);
+        CHECK(minD > R * 0.7f && maxD < R * 1.5f, "seed %d: orbit radius drifted (%.0f-%.0f vs %.0f)", seed, minD, maxD, R);
         CHECK(minLockSpeed < c.slideOrbitSpeed * 0.35f, "seed %d: no wind-up braking (min speed %.0f)", seed, minLockSpeed);
         CHECK(peakChargeSpeed > c.slideOrbitSpeed * 1.15f, "seed %d: charge not faster than circling (%.0f)", seed, peakChargeSpeed);
         CHECK(maxSpeed <= c.slideChargeSpeed * 1.02f, "seed %d: exceeded top speed (%.0f)", seed, maxSpeed);
@@ -274,14 +274,81 @@ static void testSlideRecirclesAfterHit() {
     Env e; e.reset(960, 540);
     e.sim.slideMode = true;
     e.putMartOnCursor();
-    e.sim.slidePhase = Sim::SlidePhase::Charge; e.sim.slideAiReady = true;
+    e.sim.mart.slide.phase = SlidePhase::Charge; e.sim.mart.slide.ready = true;
     e.step(DT);
     CHECK(e.sim.stats.hits == 1, "expected the parked Mart to hit immediately");
     for (int i = 0; i < 10; ++i) e.step(DT);
-    CHECK(e.sim.slidePhase == Sim::SlidePhase::Orbit, "should be circling after a hit (phase %d)", (int)e.sim.slidePhase);
+    CHECK(e.sim.mart.slide.phase == SlidePhase::Orbit, "should be circling after a hit (phase %d)", (int)e.sim.mart.slide.phase);
     e.sim.slideMode = false;
     e.step(DT);
-    CHECK(!e.sim.slideAiReady, "leaving slide mode should reset the AI");
+    CHECK(!e.sim.mart.slide.ready, "leaving slide mode should reset the AI");
+}
+
+static void testSlideDoesNotMerge() {
+    std::printf("[6c] Slide mode: Marts never merge; normal mode still merges them\n");
+    for (int slide = 0; slide < 2; ++slide) {
+        Env e; e.reset(960, 540);
+        e.sim.slideMode = slide == 1;
+        e.sim.mart.pos = V2(300.f, 300.f);
+        e.sim.addMart(V2(310.f, 300.f));   // overlapping on purpose
+        e.sim.addMart(V2(290.f, 305.f));
+        bool merged = false;
+        for (int i = 0; i < 120 * 3; ++i) {
+            e.step(DT);
+            if (e.sim.extraMarts.size() < 2) merged = true;
+        }
+        std::printf("  slide=%d: extras left %zu, merged=%d\n", slide, e.sim.extraMarts.size(), (int)merged);
+        if (slide) CHECK(!merged && e.sim.extraMarts.size() == 2, "Marts merged while sliding");
+        else CHECK(merged, "normal mode should still merge touching Marts");
+    }
+}
+
+static void testSlideAllMartsAreNextbots() {
+    std::printf("[6d] Slide mode: every Mart runs the slide brain, and any of them can land the hit\n");
+    Env e; e.reset(960, 540);
+    e.sim.slideMode = true;
+    e.sim.mart.pos = V2(150.f, 150.f);
+    e.sim.addMart(V2(1700.f, 150.f));
+    e.sim.addMart(V2(150.f, 950.f));
+    e.sim.addMart(V2(1700.f, 950.f));
+    std::vector<bool> locked(4, false);
+    float maxSpeed = 0; bool finite = true;
+    for (int i = 0; i < 120 * 12 && e.sim.stats.hits == 0; ++i) {
+        e.step(DT);
+        auto look = [&](const Mart& m, int k) {
+            if (!m.slide.ready) return;
+            if (m.slide.phase != SlidePhase::Orbit) locked[k] = true;
+            maxSpeed = std::max(maxSpeed, m.speed);
+            if (!std::isfinite(m.pos.x) || !std::isfinite(m.pos.y)) finite = false;
+        };
+        look(e.sim.mart, 0);
+        for (size_t k = 0; k < e.sim.extraMarts.size(); ++k) look(e.sim.extraMarts[k], (int)k + 1);
+    }
+    CHECK(finite, "a Mart went non-finite");
+    CHECK(e.sim.extraMarts.size() == 3, "expected 3 extra Marts, got %zu", e.sim.extraMarts.size());
+    for (const Mart& m : e.sim.extraMarts) CHECK(m.slide.ready, "an extra Mart never started the slide AI");
+    int started = 0; for (bool b : locked) started += b;
+    std::printf("  %d of 4 Marts reached lock/charge before the first hit (hits=%d, top speed %.0f)\n",
+                started, e.sim.stats.hits, maxSpeed);
+    CHECK(e.sim.stats.hits == 1, "nobody hit the cursor");
+
+    // An EXTRA Mart parked on the cursor in charge phase must be able to land the hit by itself.
+    Env f; f.reset(960, 540);
+    f.sim.slideMode = true;
+    f.sim.mart.pos = V2(100.f, 100.f);           // main Mart far away
+    f.sim.addMart(V2(960.f, 540.f - 0.17f * f.sim.drawH()));
+    f.sim.extraMarts[0].slide.phase = SlidePhase::Charge; f.sim.extraMarts[0].slide.ready = true;
+    f.step(DT);
+    CHECK(f.sim.stats.hits == 1, "an extra Mart sitting on the cursor should hit it");
+    CHECK(f.sim.extraMarts[0].cooldown > 0.f, "the extra Mart that hit should be on cooldown");
+    CHECK(f.sim.mart.cooldown == 0.f, "the main Mart must not be put on cooldown by someone else's hit");
+
+    // Extra Marts must not hit in normal mode (unchanged behaviour)
+    Env g; g.reset(960, 540);
+    g.sim.mart.pos = V2(100.f, 100.f);
+    g.sim.addMart(V2(960.f, 540.f - 0.17f * g.sim.drawH()));
+    g.step(DT);
+    CHECK(g.sim.stats.hits == 0, "extra Marts should not hit outside slide mode");
 }
 
 static void dumpFrames(const char* blobPath, const char* outPrefix) {
@@ -348,6 +415,8 @@ int main(int argc, char** argv) {
     testChaseDoesNotOrbit();
     testSlideNextbot();
     testSlideRecirclesAfterHit();
+    testSlideDoesNotMerge();
+    testSlideAllMartsAreNextbots();
     if (argc >= 3) { std::printf("[7] frame dump\n"); dumpFrames(argv[1], argv[2]); }
     std::printf(g_fail ? "\n%d CHECK(S) FAILED\n" : "\nALL CHECKS PASSED\n", g_fail);
     return g_fail ? 1 : 0;
