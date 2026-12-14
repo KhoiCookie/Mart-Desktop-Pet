@@ -44,20 +44,28 @@ public:
     int w = 0, h = 0;
     float ox = 0, oy = 0;    // screen coordinate of canvas pixel (0,0)
     IRect cur, last;
+    std::vector<IRect> currentRects, previousRects, dirtyRects;
 
     void beginFrame() {
-        if (!last.empty())
-            for (int y = last.t; y < last.b; ++y)
-                std::memset(px + (size_t)y * w + last.l, 0, (size_t)(last.r - last.l) * 4);
+        dirtyRects = previousRects;
+        for (const IRect& r : previousRects)
+            for (int y = r.t; y < r.b; ++y)
+                std::memset(px + (size_t)y * w + r.l, 0, (size_t)(r.r - r.l) * 4);
+        currentRects.clear();
         cur = IRect{};
     }
     // returns the rectangle that changed (old + new), for UpdateLayeredWindow
     IRect endFrame() {
         IRect u = unite(last, cur);
+        for (const IRect& r : currentRects) addRect(dirtyRects, r);
+        previousRects = currentRects;
         last = cur;
         return u;
     }
-    void forceFullRedraw() { last = IRect{0, 0, w, h}; }
+    void forceFullRedraw() {
+        last = IRect{0, 0, w, h};
+        previousRects.assign(1, last);
+    }
 
     // ---- primitives (all coordinates in SCREEN space) ----
     void disc(float cx, float cy, float rad, Col c, float alpha) {
@@ -126,7 +134,7 @@ public:
 
     // Draw one sprite frame centred on (cx,cy) at a final size of dw x dh pixels,
     // rotated by rot radians. 2x2 supersampled so downscaling stays smooth.
-    void sprite(const Sprite& s, int fi, float cx, float cy, float dw, float dh, float rot, float alpha) {
+    void sprite(const Sprite& s, int fi, float cx, float cy, float dw, float dh, float rot, float alpha, bool fast = false) {
         cx -= ox; cy -= oy;
         float cs = std::cos(rot), sn = std::sin(rot);
         float hw = dw * 0.5f, hh = dh * 0.5f;
@@ -139,11 +147,41 @@ public:
         const uint8_t* src = s.frame(((fi % s.frames) + s.frames) % s.frames);
         float kx = s.w / dw, ky = s.h / dh;
         static const float off[4][2] = {{0.25f, 0.25f}, {0.75f, 0.25f}, {0.25f, 0.75f}, {0.75f, 0.75f}};
+        // Supersampling helps when reducing a sprite. At larger sizes, one
+        // bilinear sample per output pixel is already smooth and avoids doing
+        // four full texture samples for every pixel of a giant Mart.
+        const bool supersample = !fast && dw < s.w && dh < s.h;
+        const int sampleCount = supersample ? 4 : 1;
+        if (!supersample) {
+            // In the fast path, inverse-transform one scanline start and step
+            // through texture space linearly instead of repeating two matrix
+            // multiplies for every output pixel.
+            const float du = cs * kx, dv = -sn * ky;
+            const float k = alpha;
+            for (int y = bb.t; y < bb.b; ++y) {
+                float dy = y + 0.5f - cy;
+                float dx = bb.l + 0.5f - cx;
+                float u = (cs * dx + sn * dy + hw) * kx;
+                float v = (-sn * dx + cs * dy + hh) * ky;
+                for (int x = bb.l; x < bb.r; ++x, u += du, v += dv) {
+                    if (u < -1.f || v < -1.f || u > s.w + 1.f || v > s.h + 1.f) continue;
+                    float acc[4] = {0, 0, 0, 0};
+                    bilinear(src, s.w, s.h, u, v, acc);
+                    if (acc[3] <= 0.f) continue;
+                    uint32_t a = clamp8(acc[3] * k), r = clamp8(acc[2] * k);
+                    uint32_t g = clamp8(acc[1] * k), b = clamp8(acc[0] * k);
+                    px[(size_t)y * w + x] = over(px[(size_t)y * w + x], (a << 24) | (r << 16) | (g << 8) | b);
+                }
+            }
+            return;
+        }
         for (int y = bb.t; y < bb.b; ++y)
             for (int x = bb.l; x < bb.r; ++x) {
                 float acc[4] = {0, 0, 0, 0};
-                for (auto& o : off) {
-                    float dx = x + o[0] - cx, dy = y + o[1] - cy;
+                for (int si = 0; si < sampleCount; ++si) {
+                    float oxs = supersample ? off[si][0] : 0.5f;
+                    float oys = supersample ? off[si][1] : 0.5f;
+                    float dx = x + oxs - cx, dy = y + oys - cy;
                     float lx = cs * dx + sn * dy;
                     float ly = -sn * dx + cs * dy;
                     float u = (lx + hw) * kx, v = (ly + hh) * ky;
@@ -151,7 +189,7 @@ public:
                     bilinear(src, s.w, s.h, u, v, acc);
                 }
                 if (acc[3] <= 0.f) continue;
-                float k = 0.25f * alpha;
+                float k = alpha / sampleCount;
                 uint32_t a = clamp8(acc[3] * k), r = clamp8(acc[2] * k), g = clamp8(acc[1] * k), b = clamp8(acc[0] * k);
                 px[(size_t)y * w + x] = over(px[(size_t)y * w + x], (a << 24) | (r << 16) | (g << 8) | b);
             }
@@ -198,7 +236,26 @@ private:
     IRect clip(int l, int t, int r, int b) const {
         return {std::max(l, 0), std::max(t, 0), std::min(r, w), std::min(b, h)};
     }
-    void mark(IRect r) { cur = unite(cur, r); }
+    static void addRect(std::vector<IRect>& rects, IRect r) {
+        if (r.empty()) return;
+        // Join overlapping or adjacent damage so a Mart's glow and sprite
+        // become one update while distant Marts keep independent rectangles.
+        for (size_t i = 0; i < rects.size();) {
+            const IRect& q = rects[i];
+            if (r.l <= q.r + 2 && r.r + 2 >= q.l && r.t <= q.b + 2 && r.b + 2 >= q.t) {
+                r = unite(r, q);
+                rects[i] = rects.back();
+                rects.pop_back();
+                i = 0;
+            } else ++i;
+        }
+        if (rects.size() >= 24) {
+            for (const IRect& q : rects) r = unite(r, q);
+            rects.clear();
+        }
+        rects.push_back(r);
+    }
+    void mark(IRect r) { cur = unite(cur, r); addRect(currentRects, r); }
 };
 
 // ---------------------------------------------------------------------------
@@ -215,7 +272,7 @@ inline Col sparkColour(float t) {  // t = remaining life 1..0
     return lerpCol(cool, mid, t / 0.30f);
 }
 
-inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Sprite* mergeSpr = nullptr) {
+inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Sprite* mergeSpr = nullptr, const Sprite* slideSpr = nullptr) {
     const float S = sim.cfg.scale;
 
     for (const Particle& p : sim.parts) {
@@ -239,9 +296,13 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
     }
 
     // Mart (with the faint light he gives off in the game)
+    const bool fastCrowd = !sim.extraMarts.empty();
+    const bool crowded = sim.extraMarts.size() >= 3;
     auto drawMart = [&](const Mart& m) {
         float dh = sim.drawH(m), dw = sim.drawW(m);
-        cv.glow(m.pos.x, m.pos.y + 0.1f * dh, dw * 0.85f, {90, 190, 255}, 0.10f);
+        if (&m == &sim.mart || !crowded)
+            cv.glow(m.pos.x, m.pos.y + 0.1f * dh,
+                    std::min(dw * 0.85f, sim.drawW() * 0.85f), {90, 190, 255}, 0.10f);
         const Sprite* activeSprite = &spr;
         int frame = spr.ms > 0 ? (int)(m.animT * 1000.f / spr.ms) : 0;
         if (mergeSpr && mergeSpr->frames > 0 && m.mergeT >= 0.f &&
@@ -249,9 +310,27 @@ inline void renderScene(Canvas& cv, const Sim& sim, const Sprite& spr, const Spr
             activeSprite = mergeSpr;
             frame = mergeSpr->ms > 0 ? (int)(m.mergeT * 1000.f / mergeSpr->ms) : 0;
         }
+        if (&m == &sim.mart && sim.slideMode && slideSpr && slideSpr->frames > 0) {
+            activeSprite = slideSpr;
+            frame = slideSpr->ms > 0 ? (int)(m.animT * 1000.f / slideSpr->ms) : 0;
+        }
         float sx = 1.f + m.sq * 0.5f, sy = 1.f - m.sq * 0.5f;
-        cv.sprite(*activeSprite, frame, m.pos.x, m.pos.y, dw * sx, dh * sy, m.tilt, 1.f);
+        cv.sprite(*activeSprite, frame, m.pos.x, m.pos.y, dw * sx, dh * sy, m.tilt, 1.f, fastCrowd);
     };
+    if (sim.slideMode && slideSpr && slideSpr->frames > 0) {
+        size_t trailCount = sim.mart.size >= 2.3f ? 2 : (sim.mart.size >= 1.5f ? 4 : 9);
+        size_t firstTrail = sim.slideTrail.size() > trailCount ? sim.slideTrail.size() - trailCount : 0;
+        int trailFrame = (int)(sim.mart.animT * 1000.f / std::max(1, slideSpr->ms));
+        float trailScale = sim.mart.size >= 2.3f ? 0.68f : 1.f;
+        for (size_t i = firstTrail; i < sim.slideTrail.size(); ++i) {
+            float alpha = 0.30f * (float)(i - firstTrail + 1) /
+                          (float)(sim.slideTrail.size() - firstTrail + 1);
+            V2 p = sim.slideTrail[i];
+            cv.sprite(*slideSpr, trailFrame,
+                      p.x, p.y, sim.drawW(sim.mart) * trailScale, sim.drawH(sim.mart) * trailScale,
+                      sim.mart.tilt, alpha, fastCrowd);
+        }
+    }
     drawMart(sim.mart);
     for (const Mart& m : sim.extraMarts) drawMart(m);
 

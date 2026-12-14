@@ -157,6 +157,7 @@ struct Input {
 struct Output {
     bool setCursor = false;
     int x = 0, y = 0;
+    bool cursorHit = false, merged = false;
 };
 
 struct Stats {
@@ -175,6 +176,9 @@ public:
     float aspect = 1.1f;  // sprite w/h
     float time = 0;
     V2 prevCursor;
+    bool slideMode = false;
+    std::vector<V2> slideTrail;
+    float slideTrailT = 0;
 
     static constexpr size_t kMaxParts = 3500;
 
@@ -225,15 +229,26 @@ public:
             m.animT += dt;
             if (m.mergeT >= 0.f) m.mergeT += dt;
         }
+        size_t martCountBeforeMerge = extraMarts.size();
         mergeTouchingMarts();
+        out.merged = extraMarts.size() < martCountBeforeMerge;
 
         if (canHit && ellipseHit(prevCursor, cursor)) {
             launch(cursor, in);
+            out.cursorHit = true;
             if (!stepped) stepBullet(dt, in, out);
         }
         prevCursor = cursor;
 
         updateParticles(dt);
+        if (slideMode) {
+            slideTrailT += dt;
+            if (slideTrailT >= 0.045f) {
+                slideTrailT = 0;
+                slideTrail.push_back(mart.pos);
+                if (slideTrail.size() > 9) slideTrail.erase(slideTrail.begin());
+            }
+        } else { slideTrail.clear(); slideTrailT = 0; }
     }
 
     void mergeTouchingMarts() {
@@ -260,17 +275,17 @@ public:
         float dist = to.len();
         float want = dist > 1e-3f ? std::atan2(to.y, to.x) : m.ang;
         float diff = wrapPi(want - m.ang);
-        float maxTurn = cfg.martTurnRate * dt;
+        float maxTurn = cfg.martTurnRate * (slideMode ? 0.24f : 1.f) * dt;
         m.ang += clampf(diff, -maxTurn, maxTurn);
 
-        float wantSpeed = S(cfg.martMaxSpeed);
+        float wantSpeed = S(cfg.martMaxSpeed) * (slideMode ? 4.2f : 1.f);
         // Slow down when he has to turn sharply close to the target, otherwise a
         // turn-rate-limited chaser can orbit its target forever.
-        if (dist < S(240.f)) wantSpeed *= 0.3f + 0.7f * std::max(0.f, std::cos(diff));
+        if (!slideMode && dist < S(240.f)) wantSpeed *= 0.3f + 0.7f * std::max(0.f, std::cos(diff));
         // When he can't hit (cooldown / you're holding a button) he just hovers near you.
-        if (!canHit) wantSpeed *= clampf((dist - S(40.f)) / S(160.f), 0.12f, 1.f);
+        if (!canHit && !slideMode) wantSpeed *= clampf((dist - S(40.f)) / S(160.f), 0.12f, 1.f);
 
-        float acc = S(cfg.martAccel);
+        float acc = S(cfg.martAccel) * (slideMode ? 3.2f : 1.f);
         m.speed += clampf(wantSpeed - m.speed, -acc * 2.5f * dt, acc * dt);
 
         V2 v(std::cos(m.ang) * m.speed, std::sin(m.ang) * m.speed);
